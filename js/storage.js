@@ -8,7 +8,15 @@
  * devices and with realtime pulls.
  */
 const DB = (() => {
-  const STORAGE_KEY = 'badminton_queue_db';
+  // Local copy of the data. Each club gets its own copy; without a club
+  // (not signed in) the device works locally under the base key.
+  const BASE_KEY = 'badminton_queue_db';
+  let STORAGE_KEY = BASE_KEY;
+
+  /** Switch the local copy to `clubId` (null = this device only, no club). */
+  function useClub(clubId) {
+    STORAGE_KEY = clubId ? `${BASE_KEY}:${clubId}` : BASE_KEY;
+  }
 
   const DEFAULT_DATA = {
     settings: {
@@ -510,6 +518,7 @@ const DB = (() => {
   }
 
   return {
+    useClub,
     get, update, save, localOnly,
     addPlayer, removePlayer, getPlayer, updatePlayer, isPlaying,
     enqueue, enqueueMany, dequeue, clearQueue, reorderQueue, gamesToday,

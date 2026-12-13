@@ -1,11 +1,18 @@
 /**
  * Player Cloud — Supabase queries scoped to the Player PWA
+ *
+ * Multi-club: after setClub(), every query and subscription is limited to
+ * that club. A player has a separate players row (and device link) per club.
  */
 const PlayerCloud = (() => {
   const SUPABASE_URL = 'https://uwlmcpcfgoiivzgvnhpa.supabase.co';
   const SUPABASE_KEY = 'sb_publishable_qJPyx2H5VluZlkWyXdUxyg_dctzZgGm';
 
   let sb = null;
+  let clubId = null;
+
+  function setClub(id) { clubId = id || null; }
+  const scoped = q => q.eq('club_id', clubId);
 
   function init() {
     if (window.supabase?.createClient) {
@@ -16,24 +23,34 @@ const PlayerCloud = (() => {
     }
   }
 
-  function ready() { return sb !== null; }
+  /** Connected and a club is chosen. */
+  function ready() { return sb !== null && clubId !== null; }
+
+  // ── Clubs ────────────────────────────────────────────────
+  /**
+   * Look up a club by its code. Returns { club } (null if no such code) or
+   * { error } when the lookup itself failed (offline, server error).
+   */
+  async function findClub(code) {
+    if (!sb) return { error: { message: 'No connection' } };
+    const { data, error } = await sb.rpc('club_by_code', { p_code: String(code || '').trim().toUpperCase() });
+    if (error) return { error };
+    const row = Array.isArray(data) ? data[0] : data;
+    return { club: row ? { id: row.id, name: row.name, code: row.code } : null };
+  }
 
   // ── Identity ─────────────────────────────────────────────
   async function getLinkedPlayerId(deviceId) {
     if (!ready()) return null;
-    const { data } = await sb.from('player_devices').select('player_id').eq('device_id', deviceId).maybeSingle();
+    const { data } = await scoped(sb.from('player_devices').select('player_id').eq('device_id', deviceId)).maybeSingle();
     return data?.player_id || null;
-  }
-
-  async function linkDevice(deviceId, playerId) {
-    if (!ready()) return;
-    await sb.from('player_devices').upsert({ device_id: deviceId, player_id: playerId });
   }
 
   // ── Join Requests ─────────────────────────────────────────
   async function submitJoinRequest(deviceId, profile) {
     if (!ready()) return { error: 'Offline' };
     const { data, error } = await sb.from('join_requests').insert({
+      club_id: clubId,
       device_id: deviceId,
       display_name: profile.displayName,
       skill_level: profile.skillLevel,
@@ -49,12 +66,13 @@ const PlayerCloud = (() => {
   async function submitQueueRequest(deviceId, playerId, displayName, skillLevel) {
     if (!ready()) return { error: 'Offline' };
     // Remove any previous pending queue request from this device first
-    await sb.from('join_requests')
+    await scoped(sb.from('join_requests')
       .delete()
       .eq('device_id', deviceId)
       .eq('type', 'queue_join')
-      .eq('status', 'pending');
+      .eq('status', 'pending'));
     const { data, error } = await sb.from('join_requests').insert({
+      club_id: clubId,
       device_id: deviceId,
       player_id: playerId,
       display_name: displayName,
@@ -67,9 +85,9 @@ const PlayerCloud = (() => {
 
   async function getMyRequest(deviceId) {
     if (!ready()) return null;
-    const { data } = await sb.from('join_requests')
+    const { data } = await scoped(sb.from('join_requests')
       .select('*')
-      .eq('device_id', deviceId)
+      .eq('device_id', deviceId))
       .eq('type', 'registration')
       .order('created_at', { ascending: false })
       .limit(1)
@@ -79,23 +97,25 @@ const PlayerCloud = (() => {
 
   async function getMyQueueRequest(deviceId) {
     if (!ready()) return null;
-    const { data } = await sb.from('join_requests')
+    const { data } = await scoped(sb.from('join_requests')
       .select('*')
-      .eq('device_id', deviceId)
+      .eq('device_id', deviceId))
       .eq('type', 'queue_join')
       .eq('status', 'pending')
+      .limit(1)
       .maybeSingle();
     return data;
   }
 
   async function submitLeaveRequest(deviceId, playerId, displayName) {
     if (!ready()) return { error: 'Offline' };
-    await sb.from('join_requests')
+    await scoped(sb.from('join_requests')
       .delete()
       .eq('device_id', deviceId)
       .eq('type', 'queue_leave')
-      .eq('status', 'pending');
+      .eq('status', 'pending'));
     const { data, error } = await sb.from('join_requests').insert({
+      club_id: clubId,
       device_id: deviceId,
       player_id: playerId,
       display_name: displayName,
@@ -112,6 +132,7 @@ const PlayerCloud = (() => {
     // inviteDeviceMap = { playerId: deviceId } for notification
     if (!ready()) return { error: 'Offline' };
     const { data: req, error } = await sb.from('match_requests').insert({
+      club_id: clubId,
       requester_id: requesterId,
       requester_device_id: requesterDeviceId,
       team_a: teamA,
@@ -249,7 +270,7 @@ const PlayerCloud = (() => {
   // ── Device lookup (for invite notifications) ───────────────
   async function getPlayerDevices(playerIds) {
     if (!ready()) return {};
-    const { data } = await sb.from('player_devices').select('player_id, device_id').in('player_id', playerIds);
+    const { data } = await scoped(sb.from('player_devices').select('player_id, device_id').in('player_id', playerIds));
     const map = {};
     for (const row of (data || [])) map[row.player_id] = row.device_id;
     return map;
@@ -259,8 +280,8 @@ const PlayerCloud = (() => {
   /** Currency code chosen by the queue master, or null if unavailable. */
   async function getCurrency() {
     if (!ready()) return null;
-    const { data, error } = await sb.from('badminton_settings')
-      .select('value').eq('key', 'currency').maybeSingle();
+    const { data, error } = await scoped(sb.from('badminton_settings')
+      .select('value').eq('key', 'currency')).maybeSingle();
     if (error || !data) return null;
     return typeof data.value === 'string' ? data.value : null;
   }
@@ -268,21 +289,21 @@ const PlayerCloud = (() => {
   // ── Player data ───────────────────────────────────────────
   async function getPlayer(playerId) {
     if (!ready()) return null;
-    const { data } = await sb.from('players').select('*').eq('id', playerId).maybeSingle();
+    const { data } = await scoped(sb.from('players').select('*').eq('id', playerId)).maybeSingle();
     return data;
   }
 
   async function getAllPlayers() {
     if (!ready()) return [];
-    const { data } = await sb.from('players').select('id,name,skill_level,rating');
+    const { data } = await scoped(sb.from('players').select('id,name,skill_level,rating'));
     return data || [];
   }
 
   // ── Queue ─────────────────────────────────────────────────
   async function getQueue() {
     if (!ready()) return [];
-    const { data } = await sb.from('queue')
-      .select('player_id, position, queued_at, games_played_today')
+    const { data } = await scoped(sb.from('queue')
+      .select('player_id, position, queued_at, games_played_today'))
       .order('position', { ascending: true });
     return data || [];
   }
@@ -290,8 +311,8 @@ const PlayerCloud = (() => {
   // ── Matches ───────────────────────────────────────────────
   async function getActiveMatches() {
     if (!ready()) return [];
-    const { data } = await sb.from('matches')
-      .select('*')
+    const { data } = await scoped(sb.from('matches')
+      .select('*'))
       .eq('is_active', true);
     return data || [];
   }
@@ -299,8 +320,8 @@ const PlayerCloud = (() => {
   async function getPlayerMatches(playerId) {
     if (!ready()) return [];
     // matches where player is in team_a or team_b arrays
-    const { data } = await sb.from('matches')
-      .select('*')
+    const { data } = await scoped(sb.from('matches')
+      .select('*'))
       .eq('is_active', false)
       .or(`team_a.cs.{"${playerId}"},team_b.cs.{"${playerId}"}`)
       .order('ended_at', { ascending: false })
@@ -310,8 +331,8 @@ const PlayerCloud = (() => {
 
   async function getRecentFinishedMatches(limit = 20) {
     if (!ready()) return [];
-    const { data } = await sb.from('matches')
-      .select('team_a, team_b, is_active, started_at, ended_at')
+    const { data } = await scoped(sb.from('matches')
+      .select('team_a, team_b, is_active, started_at, ended_at'))
       .eq('is_active', false)
       .order('ended_at', { ascending: false })
       .limit(limit);
@@ -320,7 +341,7 @@ const PlayerCloud = (() => {
 
   async function getCompletedMatchCount() {
     if (!ready()) return 0;
-    const { count } = await sb.from('matches').select('*', { count: 'exact', head: true }).eq('is_active', false);
+    const { count } = await scoped(sb.from('matches').select('*', { count: 'exact', head: true })).eq('is_active', false);
     return count || 0;
   }
 
@@ -336,19 +357,19 @@ const PlayerCloud = (() => {
   }
 
   // ── Realtime subscriptions ────────────────────────────────
-  function subscribeQueue(callback) {
+  /** This club's inserts/updates; deletes can't be filtered by realtime, so any delete triggers a re-read. */
+  function subscribeTable(table, callback) {
     if (!ready()) return null;
-    return sb.channel('player-queue')
-      .on('postgres_changes', { event: '*', schema: 'public', table: 'queue' }, callback)
+    const filter = `club_id=eq.${clubId}`;
+    return sb.channel(`player-${table}-${clubId}`)
+      .on('postgres_changes', { event: 'INSERT', schema: 'public', table, filter }, callback)
+      .on('postgres_changes', { event: 'UPDATE', schema: 'public', table, filter }, callback)
+      .on('postgres_changes', { event: 'DELETE', schema: 'public', table }, callback)
       .subscribe();
   }
 
-  function subscribeMatches(callback) {
-    if (!ready()) return null;
-    return sb.channel('player-matches')
-      .on('postgres_changes', { event: '*', schema: 'public', table: 'matches' }, callback)
-      .subscribe();
-  }
+  function subscribeQueue(callback) { return subscribeTable('queue', callback); }
+  function subscribeMatches(callback) { return subscribeTable('matches', callback); }
 
   function subscribeJoinRequest(deviceId, callback) {
     if (!ready()) return null;
@@ -371,8 +392,8 @@ const PlayerCloud = (() => {
   }
 
   return {
-    init, ready,
-    getLinkedPlayerId, linkDevice,
+    init, ready, setClub, findClub,
+    getLinkedPlayerId,
     submitJoinRequest, getMyRequest,
     submitQueueRequest, getMyQueueRequest, submitLeaveRequest,
     createMatchRequest, getMyMatchRequest, getMyInvites, respondToInvite,

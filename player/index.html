@@ -21,6 +21,25 @@
     <span>Loading…</span>
   </div>
 
+  <!-- ══ Club Screen (choose club by code) ═══════════════════ -->
+  <div id="screen-club" class="screen">
+    <div class="setup-header">
+      <div class="setup-emoji">🏸</div>
+      <h2>Join Your Club</h2>
+      <p>Scan the QR code at your club, or type the club code your queue master gives you.</p>
+    </div>
+    <form id="club-form" novalidate>
+      <div class="form-group">
+        <label for="club-code">Club code</label>
+        <input type="text" id="club-code" class="club-code-input" placeholder="e.g. SMASH7"
+               maxlength="12" autocomplete="off" autocapitalize="characters" spellcheck="false">
+      </div>
+      <div id="club-error" class="club-error" role="alert"></div>
+      <button type="submit" class="btn-submit">Join Club →</button>
+    </form>
+    <div id="club-list" class="club-list"></div>
+  </div>
+
   <!-- ══ Setup Screen ════════════════════════════════════════ -->
   <div id="screen-setup" class="screen">
     <div class="setup-header">
@@ -98,9 +117,11 @@
   <div id="screen-pending" class="screen">
     <div class="pending-icon">⏳</div>
     <div class="pending-title">Request Sent!</div>
+    <div class="pending-club" id="pending-club"></div>
     <p id="pending-msg">Waiting for the queue master to approve your registration…</p>
     <div class="pending-pulse"></div>
     <p class="pending-note">This page will update automatically when you're approved. You can also ask the queue master to add you directly.</p>
+    <button type="button" class="btn-outline-sm" onclick="PlayerApp.joinAnotherClub()">Use a different club code</button>
   </div>
 
   <!-- ══ Main App Screen ══════════════════════════════════════ -->
@@ -112,6 +133,7 @@
       <div>
         <div class="player-header-name" id="header-name">Player</div>
         <div class="player-header-level" id="header-level">Level —</div>
+        <div class="player-header-club" id="header-club"></div>
       </div>
       <div class="live-dot" id="live-indicator">LIVE</div>
     </header>

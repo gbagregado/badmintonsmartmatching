@@ -130,3 +130,16 @@ test('currency defaults to PHP and can be changed', () => {
   DB.updateSettings({ currency: 'USD' });
   assert.equal(DB.get().settings.currency, 'USD');
 });
+
+test('each club keeps its own local data', () => {
+  const DB = setup();
+  DB.useClub('club-a');
+  DB.addPlayer('Ana', 'C');
+  DB.useClub('club-b');
+  assert.equal(DB.get().players.length, 0, 'club B starts empty');
+  DB.addPlayer('Ben', 'B');
+  DB.useClub('club-a');
+  assert.deepEqual(Array.from(DB.get().players, p => p.name), ['Ana']);
+  DB.useClub(null);
+  assert.equal(DB.get().players.length, 0, 'no-club data is separate too');
+});

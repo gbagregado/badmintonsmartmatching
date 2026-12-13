@@ -15,7 +15,7 @@
   <header class="app-header">
     <div>
       <h1>🏸 Badminton Queue</h1>
-      <span class="subtitle">Smart court allocation & matchmaking</span>
+      <span class="subtitle" id="club-name">Smart court allocation & matchmaking</span>
     </div>
     <div style="margin-left:auto;display:flex;align-items:center;gap:10px">
       <button class="btn btn-outline btn-sm" onclick="App.showQRCode()" title="Show Player App QR Code">📱 Player QR</button>
@@ -290,7 +290,7 @@
     <div class="settings-section">
       <h4>🔐 Queue Master Sign-in</h4>
       <p style="color:var(--text-muted);font-size:.85rem;margin-bottom:12px">
-        Changes are saved to the cloud only when a queue master is signed in. Players' phones can view data and send requests.
+        Sign in to manage your club. Each club has its own players, queue, courts and settings; players join with the club's QR code or club code.
       </p>
       <div id="auth-status" style="font-size:.85rem;margin-bottom:10px">Not signed in</div>
       <form id="auth-signed-out" class="flex-gap" onsubmit="event.preventDefault(); App.signIn()">
@@ -299,6 +299,9 @@
         <button type="submit" class="btn btn-primary btn-sm">Sign in</button>
       </form>
       <div id="auth-signed-in" class="flex-gap" style="display:none">
+        <span id="club-picker" style="display:none">
+          <select id="club-select" onchange="App.switchClub(this.value)" title="Club you are managing"></select>
+        </span>
         <button class="btn btn-outline btn-sm" onclick="App.signOut()">Sign out</button>
       </div>
     </div>
@@ -332,8 +335,10 @@
   <div id="qr-modal" class="dialog-overlay" onclick="event.target===this && App.closeQRCode()">
     <div class="dialog qr-dialog">
       <h3>📱 Player App</h3>
-      <p class="qr-subtitle">Players scan this QR code to open the companion app on their phone.</p>
+      <p class="qr-subtitle">Players scan this code to join <strong id="qr-club-name"></strong> on their phone.</p>
       <div id="qr-container" class="qr-container"></div>
+      <div class="qr-club-code-label">No camera? Open the player app and enter club code</div>
+      <div class="qr-club-code" id="qr-club-code"></div>
       <div class="qr-url" id="qr-url-text"></div>
       <div class="dialog-actions">
         <button class="btn btn-outline btn-sm" onclick="App.closeQRCode()">Close</button>

@@ -27,7 +27,12 @@ const PlayerApp = (() => {
   let myExclusions    = [];    // player IDs I've excluded
   let inviteSub       = null;
   let matchReqSub     = null;
-  let currency        = localStorage.getItem('bqm-currency') || Money.DEFAULT_CURRENCY;
+  let currency        = Money.DEFAULT_CURRENCY;
+  // ── Clubs ──
+  // A phone can belong to several clubs. Each club approves the player
+  // separately and has its own player record (rating, history, balance).
+  let clubs = [];   // [{ id, name, code }] joined on this phone
+  let club  = null; // the club shown now
 
   // ── Helpers ───────────────────────────────────────────────
   function esc(s) {
@@ -99,7 +104,8 @@ const PlayerApp = (() => {
     }
 
     profile  = JSON.parse(localStorage.getItem('playerProfile') || 'null');
-    linkedId = localStorage.getItem('linkedPlayerId') || null;
+    localStorage.removeItem('linkedPlayerId');  // single-club version: links are now per club
+    localStorage.removeItem('bqm-currency');
 
     // Init Supabase
     PlayerCloud.init();
@@ -107,29 +113,58 @@ const PlayerApp = (() => {
     // Show loading screen briefly
     document.getElementById('screen-loading').style.display = 'flex';
 
+    // A club QR opens /player/?club=CODE
+    clubs = loadClubs();
+    const codeFromUrl = new URLSearchParams(location.search).get('club');
+    if (codeFromUrl) {
+      history.replaceState(null, '', location.pathname);
+      const { club: found, message } = await addClubByCode(codeFromUrl);
+      if (!found) return showClubScreen(message);
+    }
+
+    club = clubs.find(c => c.id === localStorage.getItem(CURRENT_CLUB_KEY)) || clubs[0] || null;
+    if (!club) return showClubScreen();
+    PlayerCloud.setClub(club.id);
+    currency = localStorage.getItem(currencyKey()) || Money.DEFAULT_CURRENCY;
+    linkedId = localStorage.getItem(linkKey()) || null;
+    renderClubHeader();
+
     if (!profile) {
       showScreen('screen-setup');
       return;
     }
+    await enterClub();
+  }
 
+  /** Open the current club: linked → main screen; otherwise register / wait for approval. */
+  async function enterClub() {
     // Try to resolve link from cloud
     if (!linkedId && PlayerCloud.ready()) {
       linkedId = await PlayerCloud.getLinkedPlayerId(deviceId);
-      if (linkedId) localStorage.setItem('linkedPlayerId', linkedId);
+      if (linkedId) localStorage.setItem(linkKey(), linkedId);
     }
 
-    // Check if still pending approval
     if (!linkedId && PlayerCloud.ready()) {
-      const req = await PlayerCloud.getMyRequest(deviceId);
+      let req = await PlayerCloud.getMyRequest(deviceId);
+      if (!req) {
+        // First visit to this club with an existing profile: ask to join it
+        const { data, error } = await PlayerCloud.submitJoinRequest(deviceId, profile);
+        if (error) console.warn('Join request failed:', error);
+        else req = data;
+      }
       if (req && req.status === 'pending') {
         pendingReqId = req.id;
-        showScreen('screen-pending');
+        showPending();
         subscribeForApproval();
+        return;
+      }
+      if (req && req.status === 'rejected') {
+        showPending('\u274c Your request was declined. Please ask the queue master.');
         return;
       }
       if (req && req.status === 'approved' && req.player_id) {
         linkedId = req.player_id;
-        localStorage.setItem('linkedPlayerId', linkedId);
+        localStorage.setItem(linkKey(), linkedId);
       }
     }
 
@@ -139,6 +174,110 @@ const PlayerApp = (() => {
     switchTab('queue');
   }
 
+  // ── Clubs ─────────────────────────────────────────────────
+  const CLUBS_KEY = 'bqm-clubs';
+  const CURRENT_CLUB_KEY = 'bqm-current-club';
+  const linkKey = () => `linkedPlayerId:${club.id}`;
+  const currencyKey = () => `bqm-currency:${club.id}`;
+
+  function loadClubs() {
+    try {
+      const list = JSON.parse(localStorage.getItem(CLUBS_KEY) || '[]');
+      return Array.isArray(list) ? list.filter(c => c && UUID_RE.test(c.id)) : [];
+    } catch { return []; }
+  }
+
+  function saveClubs() {
+    localStorage.setItem(CLUBS_KEY, JSON.stringify(clubs));
+  }
+
+  /** Look up a club code and make it this phone's current club. */
+  async function addClubByCode(code) {
+    const clean = String(code || '').trim().toUpperCase();
+    if (!/^[A-Z0-9]{4,12}$/.test(clean)) {
+      return { club: null, message: 'Club codes are 4–12 letters or numbers.' };
+    }
+    const { club: found, error } = await PlayerCloud.findClub(clean);
+    if (error) return { club: null, message: "Couldn't reach the server. Check your connection and try again." };
+    if (!found) return { club: null, message: `No club uses the code ${clean}. Check it with your queue master.` };
+    clubs = [...clubs.filter(c => c.id !== found.id), found];
+    saveClubs();
+    localStorage.setItem(CURRENT_CLUB_KEY, found.id);
+    return { club: found };
+  }
+
+  function showClubScreen(message) {
+    const err = document.getElementById('club-error');
+    if (err) err.textContent = message || '';
+    const others = document.getElementById('club-list');
+    if (others) {
+      others.innerHTML = clubs.length
+        ? `<div class="club-list-title">Or open a club you joined</div>` + clubs.map(c => `
+            <button type="button" class="club-list-item" onclick="PlayerApp.switchClub('${uid(c.id)}')">
+              <span>${esc(c.name)}</span><span class="club-code-chip">${esc(c.code)}</span>
+            </button>`).join('')
+        : '';
+    }
+    showScreen('screen-club');
+    document.getElementById('club-code')?.focus();
+  }
+
+  function bindClubForm() {
+    document.getElementById('club-form')?.addEventListener('submit', async e => {
+      e.preventDefault();
+      const input = document.getElementById('club-code');
+      const btn = e.target.querySelector('button[type="submit"]');
+      if (btn) btn.disabled = true;
+      const { club: found, message } = await addClubByCode(input?.value);
+      if (btn) btn.disabled = false;
+      if (!found) {
+        document.getElementById('club-error').textContent = message;
+        return;
+      }
+      location.reload(); // start over in the new club
+    });
+  }
+
+  function switchClub(clubId) {
+    if (!clubs.some(c => c.id === clubId)) return;
+    localStorage.setItem(CURRENT_CLUB_KEY, clubId);
+    location.reload();
+  }
+
+  async function leaveClub(clubId) {
+    const c = clubs.find(x => x.id === clubId);
+    if (!c) return;
+    if (!(await Dialog.confirm({
+      title: `Remove ${c.name} from this phone?`,
+      message: 'You can join again later with the club code. Your record at the club is kept by the queue master.',
+      confirmText: 'Remove club',
+      danger: true,
+    }))) return;
+    clubs = clubs.filter(x => x.id !== clubId);
+    saveClubs();
+    localStorage.removeItem(`linkedPlayerId:${clubId}`);
+    localStorage.removeItem(`bqm-currency:${clubId}`);
+    if (localStorage.getItem(CURRENT_CLUB_KEY) === clubId) {
+      if (clubs[0]) localStorage.setItem(CURRENT_CLUB_KEY, clubs[0].id);
+      else localStorage.removeItem(CURRENT_CLUB_KEY);
+    }
+    location.reload();
+  }
+
+  function renderClubHeader() {
+    const el = document.getElementById('header-club');
+    if (el) el.textContent = club ? club.name : '';
+    const pendingClub = document.getElementById('pending-club');
+    if (pendingClub) pendingClub.textContent = club ? club.name : '';
+  }
+
+  function showPending(message) {
+    const msg = document.getElementById('pending-msg');
+    if (msg) msg.textContent = message
+      || `Waiting for the queue master of ${club?.name || 'the club'} to approve your registration…`;
+    showScreen('screen-pending');
+  }
+
   async function loadAllData() {
     const jobs = [
       PlayerCloud.getAllPlayers().then(d => { allPlayers = d; }),
@@ -146,7 +285,7 @@ const PlayerApp = (() => {
       PlayerCloud.getActiveMatches().then(d => { activeMatches = d; }),
       PlayerCloud.getRecentFinishedMatches(20).then(d => { recentFinished = d; }),
       PlayerCloud.getCurrency().then(c => {
-        if (c) { currency = Money.normalize(c); localStorage.setItem('bqm-currency', currency); }
+        if (c) { currency = Money.normalize(c); localStorage.setItem(currencyKey(), currency); }
       }),
     ];
     if (linkedId) {
@@ -199,9 +338,10 @@ const PlayerApp = (() => {
   function subscribeForApproval() {
     reqSub = PlayerCloud.subscribeJoinRequest(deviceId, async (payload) => {
       const row = payload.new;
+      if (row.club_id !== club.id || row.type !== 'registration') return; // another club / request
       if (row.status === 'approved' && row.player_id) {
         linkedId = row.player_id;
-        localStorage.setItem('linkedPlayerId', linkedId);
+        localStorage.setItem(linkKey(), linkedId);
         reqSub?.unsubscribe?.();
         clearInterval(_pollTimer);
         await loadAllData();
@@ -211,7 +351,7 @@ const PlayerApp = (() => {
       } else if (row.status === 'rejected') {
         reqSub?.unsubscribe?.();
         clearInterval(_pollTimer);
-        document.getElementById('pending-msg').textContent = '\u274c Your request was declined. Please ask the queue master.';
+        showPending('\u274c Your request was declined. Please ask the queue master.');
       }
     });
     // Polling fallback every 5s in case Realtime filter doesn\'t fire
@@ -219,7 +359,7 @@ const PlayerApp = (() => {
       const req = await PlayerCloud.getMyRequest(deviceId);
       if (req?.status === 'approved' && req.player_id) {
         linkedId = req.player_id;
-        localStorage.setItem('linkedPlayerId', linkedId);
+        localStorage.setItem(linkKey(), linkedId);
         reqSub?.unsubscribe?.();
         clearInterval(_pollTimer);
         await loadAllData();
@@ -229,7 +369,7 @@ const PlayerApp = (() => {
       } else if (req?.status === 'rejected') {
         reqSub?.unsubscribe?.();
         clearInterval(_pollTimer);
-        document.getElementById('pending-msg').textContent = '\u274c Your request was declined. Please ask the queue master.';
+        showPending('\u274c Your request was declined. Please ask the queue master.');
       }
     }, 5000);
   }
@@ -300,6 +440,14 @@ const PlayerApp = (() => {
       if (!profile.displayName) return Dialog.alert({ title: 'Name required', message: 'Please enter your name so the queue master knows who you are.' });
 
       localStorage.setItem('playerProfile', JSON.stringify(profile));
+      updateProfileHeader();
+
+      // Editing the profile of an approved player: nothing to register
+      if (linkedId) {
+        showScreen('screen-main');
+        switchTab('profile');
+        return;
+      }
 
       if (PlayerCloud.ready()) {
         const { error } = await PlayerCloud.submitJoinRequest(deviceId, profile);
@@ -308,7 +456,7 @@ const PlayerApp = (() => {
           // Still continue offline — QM can add manually
         } else {
           pendingReqId = true;
-          showScreen('screen-pending');
+          showPending();
           subscribeForApproval();
           return;
         }
@@ -990,6 +1138,18 @@ const PlayerApp = (() => {
         </div>
 
         <div class="section-block">
+          <h4>🏟 My Clubs</h4>
+          ${clubs.map(c => `<div class="profile-row club-row">
+              <span>${esc(c.name)} <span class="club-code-chip">${esc(c.code)}</span>${c.id === club?.id ? ' <span class="you-badge">NOW</span>' : ''}</span>
+              <span>
+                ${c.id === club?.id ? '' : `<button class="btn-outline-sm" onclick="PlayerApp.switchClub('${uid(c.id)}')">Open</button>`}
+                <button class="btn-exclusion-remove" title="Remove from this phone" onclick="PlayerApp.leaveClub('${uid(c.id)}')">✕</button>
+              </span>
+            </div>`).join('')}
+          <button class="btn-outline-sm" onclick="PlayerApp.joinAnotherClub()">➕ Join another club</button>
+        </div>
+
+        <div class="section-block">
           <button class="btn-outline-sm" onclick="PlayerApp.editProfile()">✏️ Edit Profile</button>
           <button class="btn-outline-sm danger" onclick="PlayerApp.resetProfile()">🗑 Reset App</button>
         </div>
@@ -1068,18 +1228,36 @@ const PlayerApp = (() => {
   async function resetProfile() {
     if (!(await Dialog.confirm({
       title: 'Reset this app?',
-      message: 'Clears your profile from this phone. You will need to register again and be re-approved by the queue master.',
+      message: 'Clears your profile and clubs from this phone. You will need to join your clubs again and be re-approved by each queue master.',
       confirmText: 'Reset app',
       danger: true,
     }))) return;
-    localStorage.removeItem('playerProfile');
-    localStorage.removeItem('linkedPlayerId');
-    localStorage.removeItem('deviceId');
+    for (const key of Object.keys(localStorage)) {
+      if (key.startsWith('linkedPlayerId:') || key.startsWith('bqm-currency:')) localStorage.removeItem(key);
+    }
+    for (const key of ['playerProfile', 'deviceId', CLUBS_KEY, CURRENT_CLUB_KEY]) localStorage.removeItem(key);
     location.reload();
   }
 
+  function joinAnotherClub() {
+    const input = document.getElementById('club-code');
+    if (input) input.value = '';
+    showClubScreen();
+  }
+
+  function updateProfileHeader() {
+    if (!profile) return;
+    const av = document.getElementById('header-avatar');
+    const nm = document.getElementById('header-name');
+    const lv = document.getElementById('header-level');
+    if (av) av.textContent = profile.displayName.charAt(0).toUpperCase();
+    if (nm) nm.textContent = profile.displayName;
+    if (lv) lv.textContent = `Level ${profile.skillLevel}`;
+  }
+
   return {
-    init, bindSetupForm,
+    init, bindSetupForm, bindClubForm,
+    switchClub, leaveClub, joinAnotherClub, showClubScreen,
     switchTab,
     requestJoinQueue, requestLeaveQueue,
     openSetRequestModal, closeSetModal,
@@ -1092,5 +1270,6 @@ const PlayerApp = (() => {
 
 document.addEventListener('DOMContentLoaded', () => {
   PlayerApp.bindSetupForm();
+  PlayerApp.bindClubForm();
   PlayerApp.init();
 });

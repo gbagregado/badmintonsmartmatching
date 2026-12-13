@@ -12,45 +12,125 @@ const App = (() => {
 
     if (typeof Cloud !== 'undefined') {
       Cloud.onError(reportCloudError);
-      Cloud.onAuthChange(() => { updateSyncBadge(); renderAuth(); });
-      // Wait for the real connection test (no fixed timeout)
-      const ok = await Cloud.init();
-      if (ok) await onCloudConnected();
-      else scheduleReconnect();
-    }
+      Cloud.onAuthChange(user => {
+        // Signed out (here or because the session ended): stop syncing the club
+        if (!user && Cloud.getClub()) activateClub(null);
+        updateSyncBadge();
+        renderAuth();
+      });
+      // Coalesce bursts of realtime events (one finished match = several row changes)
+      let pullTimer = null;
+      Cloud.onChange((table) => {
+        console.log(`[App] Real-time update on: ${table}`);
+        if (_syncHold) { _pullPending = true; return; }
+        clearTimeout(pullTimer);
+        pullTimer = setTimeout(async () => {
+          if (await DB.syncFromCloud()) render();
+        }, 300);
+      });
+      let reqTimer = null;
+      Cloud.onRequestsChange(() => {
+        clearTimeout(reqTimer);
+        reqTimer = setTimeout(refreshAllRequests, 300);
+      });
 
-    const db = DB.get();
-    // Initialize courts if not set (demo data is never loaded automatically)
-    if (db.courts.length === 0) {
-      DB.initCourts(db.settings.courtCount);
+      // Wait for the real connection test (no fixed timeout)
+      if (await Cloud.init()) {
+        await loadClubs();
+      } else {
+        // Offline: keep working on the last club's local copy until the cloud is back
+        await activateClub(savedClub());
+        scheduleReconnect();
+      }
     }
-    updateSyncBadge();
     renderAuth();
     switchTab('dashboard');
   }
 
-  async function onCloudConnected() {
-    const pulled = await DB.syncFromCloud();
-    if (pulled) console.log('[App] Loaded data from Supabase');
+  // ── Clubs ────────────────────────────────────────────
+  const CLUB_KEY = 'bqm-club';
+  let _myClubs = [];
 
-    // Coalesce bursts of realtime events (one finished match = several row changes)
-    let pullTimer = null;
-    Cloud.onChange((table) => {
-      console.log(`[App] Real-time update on: ${table}`);
-      if (_syncHold) { _pullPending = true; return; }
-      clearTimeout(pullTimer);
-      pullTimer = setTimeout(async () => {
-        if (await DB.syncFromCloud()) render();
-      }, 300);
-    });
-    let reqTimer = null;
-    Cloud.onRequestsChange(() => {
-      clearTimeout(reqTimer);
-      reqTimer = setTimeout(refreshAllRequests, 300);
-    });
-    Cloud.subscribe();
+  function savedClub() {
+    try {
+      const c = JSON.parse(localStorage.getItem(CLUB_KEY) || 'null');
+      return c && c.id && c.code ? c : null;
+    } catch { return null; }
+  }
+
+  /** Load the signed-in QM's clubs and open the last used one (or the first). */
+  async function loadClubs() {
+    _myClubs = Cloud.getUser() ? await Cloud.getMyClubs() : [];
+    const saved = savedClub();
+    const club = _myClubs.find(c => c.id === saved?.id) || _myClubs[0] || null;
+    await activateClub(club);
+    return _myClubs;
+  }
+
+  /**
+   * Switch this device to `club` (null = no club: local data only).
+   * Each club has its own local copy, so switching never mixes data.
+   */
+  async function activateClub(club) {
+    Cloud.setClub(club);
+    DB.useClub(club?.id || null);
+    if (club) localStorage.setItem(CLUB_KEY, JSON.stringify({ id: club.id, name: club.name, code: club.code }));
+
+    let pullFailed = false;
+    if (Cloud.isConnected()) {
+      const pulled = await DB.syncFromCloud();
+      if (pulled) console.log(`[App] Loaded ${club.name} from Supabase`);
+      else pullFailed = true;
+      Cloud.subscribe();
+      refreshAllRequests();
+    } else {
+      clearRequestsPanels();
+    }
+
+    const db = DB.get();
+    // A new club (or device) starts with its court count; demo data is never
+    // loaded automatically. Skipped if the cloud read failed, so courts the
+    // cloud already has are never replaced by an empty local copy.
+    if (db.courts.length === 0 && !pullFailed) DB.initCourts(db.settings.courtCount);
+    updateClubUI();
     updateSyncBadge();
-    refreshAllRequests();
+    renderAuth();
+    render();
+  }
+
+  async function switchClub(clubId) {
+    const club = _myClubs.find(c => c.id === clubId);
+    if (!club || club.id === Cloud.getClub()?.id) return;
+    await activateClub(club);
+    toast(`Switched to ${club.name}`, 'success');
+  }
+
+  function updateClubUI() {
+    const club = typeof Cloud !== 'undefined' ? Cloud.getClub() : null;
+    const nameEl = document.getElementById('club-name');
+    if (nameEl) nameEl.textContent = club ? `${club.name} · code ${club.code}` : 'Smart court allocation & matchmaking';
+
+    const wrap = document.getElementById('club-picker');
+    const select = document.getElementById('club-select');
+    if (wrap && select) {
+      wrap.style.display = _myClubs.length > 1 ? '' : 'none';
+      select.innerHTML = _myClubs
+        .map(c => `<option value="${esc(c.id)}">${esc(c.name)} (${esc(c.code)})</option>`).join('');
+      if (club) select.value = club.id;
+    }
+  }
+
+  function clearRequestsPanels() {
+    _joinRequests = new Map();
+    _matchRequests = new Map();
+    const list = document.getElementById('join-requests-list');
+    if (list) list.innerHTML = '';
+    const mlist = document.getElementById('match-requests-list');
+    if (mlist) mlist.innerHTML = '';
+    const mpanel = document.getElementById('match-requests-panel');
+    if (mpanel) mpanel.style.display = 'none';
+    const badge = document.getElementById('requests-badge');
+    if (badge) badge.style.display = 'none';
   }
 
   // While a reset / import / demo load waits for the "replace cloud data?"
@@ -79,8 +159,7 @@ const App = (() => {
       if (!(await Cloud.testConnection())) return;
       clearInterval(_reconnectTimer);
       _reconnectTimer = null;
-      await onCloudConnected();
-      render();
+      await loadClubs();
       toast('Reconnected to cloud', 'success');
     }, 30000);
   }
@@ -104,12 +183,18 @@ const App = (() => {
   function updateSyncBadge() {
     const badge = document.getElementById('sync-badge');
     if (!badge) return;
-    const online = typeof Cloud !== 'undefined' && Cloud.isConnected();
-    if (online) {
-      const user = Cloud.getUser();
+    const online = typeof Cloud !== 'undefined' && Cloud.isOnline();
+    const user = online ? Cloud.getUser() : null;
+    if (online && Cloud.isConnected()) {
       badge.className = 'sync-badge online';
-      badge.textContent = user ? '☁️ Synced' : '☁️ Synced · not signed in';
-      badge.title = user ? `Signed in as ${user.email}` : 'Sign in under Settings to make changes';
+      badge.textContent = '☁️ Synced';
+      badge.title = `${Cloud.getClub().name} — signed in as ${user?.email || '?'}`;
+    } else if (online) {
+      badge.className = 'sync-badge offline';
+      badge.textContent = user ? '⚠️ No club' : '💾 Local · sign in';
+      badge.title = user
+        ? 'This account is not a queue master of any club yet'
+        : 'Sign in under Settings to manage your club';
     } else {
       badge.className = 'sync-badge offline';
       badge.textContent = '💾 Local Only';
@@ -134,16 +219,20 @@ const App = (() => {
     const { error } = await Cloud.signIn(email, password);
     if (error) return toast(`Sign-in failed: ${error.message}`, 'error');
     document.getElementById('auth-password').value = '';
-    toast('Signed in', 'success');
-    updateSyncBadge();
-    renderAuth();
+    const clubs = await loadClubs();
+    if (clubs.length) toast(`Signed in — ${Cloud.getClub().name}`, 'success');
+    else Dialog.alert({
+      title: 'No club for this account',
+      message: 'You are signed in, but this account is not a queue master of any club yet. Ask the administrator to add you to a club.',
+    });
   }
 
   async function signOut() {
     await Cloud.signOut();
+    _myClubs = [];
+    localStorage.removeItem(CLUB_KEY);
+    await activateClub(null);
     toast('Signed out', 'info');
-    updateSyncBadge();
-    renderAuth();
   }
 
   // ── Navigation ───────────────────────────────────────
@@ -1045,10 +1134,21 @@ const App = (() => {
 
   // ── QR Code ───────────────────────────────────────────────
   function showQRCode() {
-    const url = window.location.origin + '/player/';
+    const club = typeof Cloud !== 'undefined' ? Cloud.getClub() : null;
+    if (!club) {
+      return Dialog.alert({
+        title: 'No club selected',
+        message: 'Sign in under Settings first. Each club has its own QR code, so players join the right club.',
+      });
+    }
+    const url = `${window.location.origin}/player/?club=${encodeURIComponent(club.code)}`;
     const el = document.getElementById('qr-container');
     const urlEl = document.getElementById('qr-url-text');
     if (urlEl) urlEl.textContent = url;
+    const codeEl = document.getElementById('qr-club-code');
+    if (codeEl) codeEl.textContent = club.code;
+    const nameEl = document.getElementById('qr-club-name');
+    if (nameEl) nameEl.textContent = club.name;
     if (el) {
       el.innerHTML = '';
       if (typeof QRCode !== 'undefined') {
@@ -1214,7 +1314,7 @@ const App = (() => {
 
     const db        = DB.get();
     _matchRequests = new Map(requests.map(r => [String(r.id), r]));
-    const exclusions = await Cloud.getExclusionsMap();
+    const exclusions = await Cloud.getExclusionsMap([...new Set(requests.flatMap(r => [...(r.team_a || []), ...(r.team_b || [])]))]);
     const recent     = await Cloud.getMatchHistory(20);
 
     list.innerHTML = requests.map(req => {
@@ -1476,7 +1576,7 @@ const App = (() => {
 
   async function pushToCloud() {
     if (typeof Cloud === 'undefined' || !Cloud.isConnected()) {
-      return toast('Not connected to Supabase', 'warning');
+      return toast('Not connected — sign in to your club first', 'warning');
     }
     toast('Pushing to cloud...', 'info');
     const ok = await Cloud.pushAll(DB.get());
@@ -1490,7 +1590,7 @@ const App = (() => {
 
   async function pullFromCloud() {
     if (typeof Cloud === 'undefined' || !Cloud.isConnected()) {
-      return toast('Not connected to Supabase', 'warning');
+      return toast('Not connected — sign in to your club first', 'warning');
     }
     toast('Pulling from cloud...', 'info');
     const ok = await DB.syncFromCloud();
@@ -1657,7 +1757,7 @@ const App = (() => {
     refreshJoinRequests, approveJoinRequest, rejectJoinRequest, addPlayerToQueue, removeFromQueue,
     refreshMatchRequests, approveMatchRequestSet, rejectMatchRequestSet, refreshAllRequests,
     saveSettings, previewCurrency, exportData, importData, resetData, loadDemoData,
-    signIn, signOut,
+    signIn, signOut, switchClub,
     pushToCloud, pullFromCloud,
     recordPayment, settlePlayer,
   };
