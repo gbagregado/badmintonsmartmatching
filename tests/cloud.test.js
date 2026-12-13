@@ -74,36 +74,36 @@ async function loadCloud(fake) {
 }
 
 test('updateSettings falls back to update/insert when the table has no matching constraint', async () => {
-  const tables = { settings: [{ key: 'courtCount', value: 6 }] };
-  const fake = fakeSupabase({ tables, noConstraint: ['settings'] });
+  const tables = { players: [], badminton_settings: [{ key: 'courtCount', value: 6 }] };
+  const fake = fakeSupabase({ tables, noConstraint: ['badminton_settings'] });
   const Cloud = await loadCloud(fake);
   const errors = [];
   Cloud.onError((label, e) => errors.push(e));
 
   assert.equal(await Cloud.updateSettings({ courtCount: 4, shuttleCost: 2.5, maxPointsPerSet: NaN }), true);
   assert.deepEqual(errors, []);
-  const byKey = Object.fromEntries(tables.settings.map(r => [r.key, r.value]));
+  const byKey = Object.fromEntries(tables.badminton_settings.map(r => [r.key, r.value]));
   assert.equal(byKey.courtCount, 4, 'existing row updated');
   assert.equal(byKey.shuttleCost, 2.5, 'missing row inserted');
   assert.equal('maxPointsPerSet' in byKey, false, 'NaN setting skipped');
-  assert.equal(tables.settings.length, 2, 'no duplicate rows');
+  assert.equal(tables.badminton_settings.length, 2, 'no duplicate rows');
 });
 
 test('upserts use ON CONFLICT directly when the constraint exists', async () => {
-  const tables = { settings: [] };
+  const tables = { players: [], badminton_settings: [] };
   const fake = fakeSupabase({ tables });
   const Cloud = await loadCloud(fake);
-  const before = fake.calls.length; // init reads settings to test the connection
+  const before = fake.calls.length; // init reads players to test the connection
   assert.equal(await Cloud.updateSettings({ courtCount: 4 }), true);
   assert.deepEqual(fake.calls.slice(before).map(c => c.op), ['upsert']);
 });
 
 test('a missing payments table does not stop a cloud reset', async () => {
-  const tables = { settings: [], players: [{ id: 'old' }], matches: [{ id: 'm1' }] };
+  const tables = { badminton_settings: [], players: [{ id: 'old' }], matches: [{ id: 'm1' }] };
   const fake = fakeSupabase({ tables });
   const from = fake.client.from;
   fake.client.from = table => {
-    if (table !== 'payments') return from(table);
+    if (table !== 'badminton_payments') return from(table);
     const err = { code: 'PGRST205', message: "Could not find the table 'public.payments' in the schema cache" };
     const q = { upsert: () => q, delete: () => q, not: () => q, then: r => r({ error: err }) };
     return q;
@@ -118,5 +118,5 @@ test('a missing payments table does not stop a cloud reset', async () => {
   );
   assert.equal(ok, true);
   assert.equal(errors.length, 1, 'reported once');
-  assert.match(errors[0], /payments table missing/);
+  assert.match(errors[0], /badminton_payments table missing/);
 });

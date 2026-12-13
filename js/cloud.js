@@ -13,6 +13,10 @@ const Cloud = (() => {
   const SUPABASE_URL = 'https://uwlmcpcfgoiivzgvnhpa.supabase.co';
   const SUPABASE_KEY = 'sb_publishable_qJPyx2H5VluZlkWyXdUxyg_dctzZgGm';
 
+  // The Supabase project is shared with another app that owns tables named
+  // "settings" (and could add "payments"), so ours are prefixed.
+  const T = { settings: 'badminton_settings', payments: 'badminton_payments' };
+
   let supabase = null;
   let connected = false;
   let currentUser = null;
@@ -48,7 +52,8 @@ const Cloud = (() => {
   async function testConnection() {
     if (!supabase) return false;
     try {
-      const { error } = await supabase.from('settings').select('key').limit(1);
+      // players always exists (unlike badminton_settings before 001_schema.sql is run)
+      const { error } = await supabase.from('players').select('id').limit(1);
       if (error) throw error;
       connected = true;
       console.log('[Cloud] ✓ Connected to Supabase');
@@ -349,7 +354,7 @@ const Cloud = (() => {
   // ── Settings ─────────────────────────────────────────
   async function getSettings() {
     if (!isConnected()) return null;
-    const { data, error } = await supabase.from('settings').select('*');
+    const { data, error } = await supabase.from(T.settings).select('*');
     if (error) { console.error('[Cloud] getSettings:', error); return null; }
     const settings = {};
     for (const row of data) settings[row.key] = row.value;
@@ -368,7 +373,8 @@ const Cloud = (() => {
       rows.push({ key, value });
     }
     if (rows.length === 0) return true;
-    const { error } = await upsertRows('settings', rows, 'key');
+    const { error } = await upsertRows(T.settings, rows, 'key');
+    if (isMissingTable(error)) return missingTable(T.settings, error); // kept on this device
     if (error) return fail('updateSettings', error);
     return true;
   }
@@ -376,7 +382,7 @@ const Cloud = (() => {
   // ── Payments ─────────────────────────────────────────
   async function getPayments() {
     if (!isConnected()) return null;
-    const { data, error } = await supabase.from('payments').select('*').order('created_at');
+    const { data, error } = await supabase.from(T.payments).select('*').order('created_at');
     if (error) {
       // Table not created yet (001_schema.sql not run) → keep local payments.
       console.warn('[Cloud] getPayments:', error.message);
@@ -405,8 +411,8 @@ const Cloud = (() => {
       note: p.note || null,
       created_at: new Date(p.createdAt).toISOString(),
     }));
-    const { error } = await upsertRows('payments', rows, 'id');
-    if (isMissingTable(error)) return missingTable('payments', error); // ledger stays on this device
+    const { error } = await upsertRows(T.payments, rows, 'id');
+    if (isMissingTable(error)) return missingTable(T.payments, error); // ledger stays on this device
     if (error) return fail('addPayments', error);
     return true;
   }
@@ -467,7 +473,7 @@ const Cloud = (() => {
       if (prune) {
         const matchIds = [...db.activeMatches, ...db.matches].map(m => m.id);
         const pruned = (await deleteMissing('matches', 'id', matchIds))
-          && (await deleteMissing('payments', 'id', (db.payments || []).map(p => p.id)))
+          && (await deleteMissing(T.payments, 'id', (db.payments || []).map(p => p.id)))
           && (await deleteMissing('players', 'id', db.players.map(p => p.id)));
         if (!pruned) return false;
       }

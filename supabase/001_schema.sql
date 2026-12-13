@@ -5,6 +5,11 @@
 -- (CREATE ... IF NOT EXISTS / ADD COLUMN IF NOT EXISTS), so it also adds
 -- anything an older database is missing.
 --
+-- SHARED PROJECT: this Supabase project also hosts another application
+-- (tenants, reservations, payroll, a multi-tenant "settings" table, ...).
+-- The badminton app therefore uses its own badminton_settings and
+-- badminton_payments tables, and nothing here touches the other app's tables.
+--
 -- Tables used only by the player app / request flow (join_requests,
 -- player_devices, match_requests, match_request_invites, player_exclusions,
 -- player_rating_history) were reconstructed from the app code. If your live
@@ -72,31 +77,13 @@ ALTER TABLE matches ADD CONSTRAINT matches_court_id_fkey
   FOREIGN KEY (court_id) REFERENCES courts(id) ON DELETE SET NULL;
 
 -- ═══ Settings ═══
-CREATE TABLE IF NOT EXISTS settings (
+-- Not named "settings": that table belongs to the other app in this project.
+CREATE TABLE IF NOT EXISTS badminton_settings (
   key TEXT PRIMARY KEY,
   value JSONB NOT NULL
 );
 
--- Some live databases have a settings table without a unique key on "key",
--- which breaks ON CONFLICT (below, and in the app's saves). Add one if
--- missing, first removing duplicate keys (one row per key is kept).
-DO $$
-BEGIN
-  IF NOT EXISTS (
-    SELECT 1
-    FROM pg_index i
-    JOIN pg_attribute a ON a.attrelid = i.indrelid AND a.attnum = i.indkey[0]
-    WHERE i.indrelid = 'public.settings'::regclass
-      AND i.indisunique AND i.indnkeyatts = 1 AND a.attname = 'key'
-  ) THEN
-    DELETE FROM public.settings a
-      USING public.settings b
-      WHERE a.key = b.key AND a.ctid < b.ctid;
-    ALTER TABLE public.settings ADD CONSTRAINT settings_key_unique UNIQUE (key);
-  END IF;
-END $$;
-
-INSERT INTO settings (key, value) VALUES
+INSERT INTO badminton_settings (key, value) VALUES
   ('courtCount', '4'),
   ('gameMode', '"doubles"'),
   ('defaultRating', '1200'),
@@ -106,7 +93,7 @@ INSERT INTO settings (key, value) VALUES
 ON CONFLICT (key) DO NOTHING;
 
 -- ═══ Payments (shuttle charges + payments received) ═══
-CREATE TABLE IF NOT EXISTS payments (
+CREATE TABLE IF NOT EXISTS badminton_payments (
   id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
   player_id UUID NOT NULL REFERENCES players(id) ON DELETE CASCADE,
   match_id UUID,
@@ -185,7 +172,7 @@ CREATE INDEX IF NOT EXISTS idx_queue_position ON queue(position);
 CREATE INDEX IF NOT EXISTS idx_matches_active ON matches(is_active) WHERE is_active = TRUE;
 CREATE INDEX IF NOT EXISTS idx_matches_ended ON matches(ended_at DESC) WHERE is_active = FALSE;
 CREATE INDEX IF NOT EXISTS idx_players_rating ON players(rating DESC);
-CREATE INDEX IF NOT EXISTS idx_payments_player ON payments(player_id);
+CREATE INDEX IF NOT EXISTS idx_badminton_payments_player ON badminton_payments(player_id);
 CREATE INDEX IF NOT EXISTS idx_rating_history_player ON player_rating_history(player_id, recorded_at);
 CREATE INDEX IF NOT EXISTS idx_join_requests_device ON join_requests(device_id);
 CREATE INDEX IF NOT EXISTS idx_join_requests_pending ON join_requests(type, created_at) WHERE status = 'pending';

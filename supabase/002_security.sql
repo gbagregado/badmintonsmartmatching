@@ -2,10 +2,13 @@
 --
 -- Run after 001_schema.sql. Safe to re-run.
 --
+-- SHARED PROJECT: only the badminton tables listed below are touched. The
+-- other application's tables (including its "settings") keep their policies.
+--
 -- Model:
 --   • Queue masters sign in (Supabase Auth, email + password) and are listed
 --     in qm_users. Only they can change players, queue, courts, matches,
---     settings, payments, or approve/reject requests.
+--     badminton_settings, badminton_payments, or approve/reject requests.
 --   • Everyone else (the publishable key shipped in both apps) can read the
 --     public session data and submit requests from the player app.
 --
@@ -46,7 +49,7 @@ BEGIN
   FOR r IN
     SELECT policyname, tablename FROM pg_policies
     WHERE schemaname = 'public' AND tablename IN (
-      'players','courts','queue','matches','settings','payments',
+      'players','courts','queue','matches','badminton_settings','badminton_payments',
       'player_rating_history','player_devices','join_requests',
       'match_requests','match_request_invites','player_exclusions','qm_users')
   LOOP
@@ -58,8 +61,8 @@ ALTER TABLE players                ENABLE ROW LEVEL SECURITY;
 ALTER TABLE courts                 ENABLE ROW LEVEL SECURITY;
 ALTER TABLE queue                  ENABLE ROW LEVEL SECURITY;
 ALTER TABLE matches                ENABLE ROW LEVEL SECURITY;
-ALTER TABLE settings               ENABLE ROW LEVEL SECURITY;
-ALTER TABLE payments               ENABLE ROW LEVEL SECURITY;
+ALTER TABLE badminton_settings     ENABLE ROW LEVEL SECURITY;
+ALTER TABLE badminton_payments     ENABLE ROW LEVEL SECURITY;
 ALTER TABLE player_rating_history  ENABLE ROW LEVEL SECURITY;
 ALTER TABLE player_devices         ENABLE ROW LEVEL SECURITY;
 ALTER TABLE join_requests          ENABLE ROW LEVEL SECURITY;
@@ -72,7 +75,7 @@ ALTER TABLE qm_users               ENABLE ROW LEVEL SECURITY;
 DO $$
 DECLARE t TEXT;
 BEGIN
-  FOREACH t IN ARRAY ARRAY['players','courts','queue','matches','settings',
+  FOREACH t IN ARRAY ARRAY['players','courts','queue','matches','badminton_settings',
                            'player_rating_history','player_devices'] LOOP
     EXECUTE format('CREATE POLICY "read %1$s" ON public.%1$I FOR SELECT TO anon, authenticated USING (true)', t);
     EXECUTE format('CREATE POLICY "qm writes %1$s" ON public.%1$I FOR ALL TO authenticated USING (public.is_qm()) WITH CHECK (public.is_qm())', t);
@@ -80,7 +83,7 @@ BEGIN
 END $$;
 
 -- ═══ Payments: queue master only (players see their total via players.balance) ═══
-CREATE POLICY "qm payments" ON payments FOR ALL TO authenticated
+CREATE POLICY "qm payments" ON badminton_payments FOR ALL TO authenticated
   USING (public.is_qm()) WITH CHECK (public.is_qm());
 
 -- ═══ qm_users: a signed-in user can see whether they are a queue master ═══
