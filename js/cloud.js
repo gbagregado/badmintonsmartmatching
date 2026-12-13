@@ -67,6 +67,23 @@ const Cloud = (() => {
   function onError(callback) { _onErrorCallback = callback; }
   function onAuthChange(callback) { _onAuthCallback = callback; }
 
+  /** Table doesn't exist, or the API's schema cache doesn't know it yet. */
+  function isMissingTable(error) {
+    return !!error && (error.code === 'PGRST205' || error.code === '42P01'
+      || /could not find the table|does not exist/i.test(error.message || ''));
+  }
+
+  const _missingTablesReported = new Set();
+  /** Report a missing optional table once per session; returns true so syncs carry on. */
+  function missingTable(table, error) {
+    console.warn(`[Cloud] table "${table}" not available:`, error.message);
+    if (!_missingTablesReported.has(table)) {
+      _missingTablesReported.add(table);
+      fail(`${table} table missing — run supabase/001_schema.sql`, error);
+    }
+    return true;
+  }
+
   /** Report a failed write; returns false so callers can `return fail(...)`. */
   function fail(label, error) {
     console.error(`[Cloud] ${label}:`, error);
@@ -361,7 +378,7 @@ const Cloud = (() => {
     if (!isConnected()) return null;
     const { data, error } = await supabase.from('payments').select('*').order('created_at');
     if (error) {
-      // Table not created yet (migration 002 not applied) → keep local payments.
+      // Table not created yet (001_schema.sql not run) → keep local payments.
       console.warn('[Cloud] getPayments:', error.message);
       return null;
     }
@@ -389,6 +406,7 @@ const Cloud = (() => {
       created_at: new Date(p.createdAt).toISOString(),
     }));
     const { error } = await upsertRows('payments', rows, 'id');
+    if (isMissingTable(error)) return missingTable('payments', error); // ledger stays on this device
     if (error) return fail('addPayments', error);
     return true;
   }
@@ -475,6 +493,7 @@ const Cloud = (() => {
       ? q.not(key, 'in', `(${keep.map(v => `"${v}"`).join(',')})`)
       : q.not(key, 'is', null);
     const { error } = await q;
+    if (isMissingTable(error)) return missingTable(table, error); // nothing to delete
     if (error) return fail(`delete stale ${table}`, error);
     return true;
   }

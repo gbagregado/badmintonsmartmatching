@@ -21,6 +21,9 @@ function fakeSupabase({ tables, noConstraint = [] }) {
       insert(r) { op = 'insert'; payload = Array.isArray(r) ? r : [r]; return q; },
       delete() { op = 'delete'; return q; },
       eq(k, v) { filters.push(r => r[k] === v); return q; },
+      not() { return q; },
+      in() { return q; },
+      order() { return q; },
       limit() { return q; },
       then(resolve) {
         calls.push({ table, op });
@@ -93,4 +96,27 @@ test('upserts use ON CONFLICT directly when the constraint exists', async () => 
   const before = fake.calls.length; // init reads settings to test the connection
   assert.equal(await Cloud.updateSettings({ courtCount: 4 }), true);
   assert.deepEqual(fake.calls.slice(before).map(c => c.op), ['upsert']);
+});
+
+test('a missing payments table does not stop a cloud reset', async () => {
+  const tables = { settings: [], players: [{ id: 'old' }], matches: [{ id: 'm1' }] };
+  const fake = fakeSupabase({ tables });
+  const from = fake.client.from;
+  fake.client.from = table => {
+    if (table !== 'payments') return from(table);
+    const err = { code: 'PGRST205', message: "Could not find the table 'public.payments' in the schema cache" };
+    const q = { upsert: () => q, delete: () => q, not: () => q, then: r => r({ error: err }) };
+    return q;
+  };
+  const Cloud = await loadCloud(fake);
+  const errors = [];
+  Cloud.onError(label => errors.push(label));
+
+  const ok = await Cloud.pushAll(
+    { players: [], matches: [], activeMatches: [], courts: [], queue: [], settings: { courtCount: 4 }, payments: [{ id: 'p', playerId: 'x', amount: 1, type: 'charge', createdAt: 0 }] },
+    { prune: true },
+  );
+  assert.equal(ok, true);
+  assert.equal(errors.length, 1, 'reported once');
+  assert.match(errors[0], /payments table missing/);
 });
