@@ -124,6 +124,14 @@ const Cloud = (() => {
     return { error };
   }
 
+  /** New queue-master account. session is null when the project asks to confirm the email first. */
+  async function signUp(email, password) {
+    if (!supabase) return { error: { message: 'Supabase not loaded' } };
+    const { data, error } = await supabase.auth.signUp({ email, password });
+    if (!error && data.session) currentUser = data.user;
+    return { error, session: data?.session || null };
+  }
+
   async function signOut() {
     if (!supabase) return;
     await supabase.auth.signOut();
@@ -133,13 +141,16 @@ const Cloud = (() => {
   /** Clubs the signed-in user is a queue master of (RLS returns only those). */
   async function getMyClubs() {
     if (!supabase || !currentUser) return [];
-    const { data, error } = await supabase.from('clubs').select('id, name, code').order('name');
+    // Through club_qms: the court owner can read every club, but runs only these
+    const { data, error } = await supabase.from('club_qms')
+      .select('clubs(id, name, code)').eq('user_id', currentUser.id);
     if (error) {
       if (isMissingTable(error)) missingTable('clubs', error);
       else console.error('[Cloud] getMyClubs:', error);
       return [];
     }
-    return data || [];
+    return (data || []).map(r => r.clubs).filter(Boolean)
+      .sort((a, b) => a.name.localeCompare(b.name));
   }
 
   // ── Upsert helper ────────────────────────────────────
@@ -830,8 +841,17 @@ const Cloud = (() => {
     const error = summary.error || attendance.error || matches.error || payments.error;
     if (error) { console.error('[Cloud] getSessionReport:', error); return null; }
     if (!summary.data) return null;
+    const session = mapSessionFromDB(summary.data);
+    // Court rent (supabase/004_owner.sql); left out if that isn't set up
+    const rent = await supabase.from('session_rentals')
+      .select('court_rate, court_hours, rent').eq('id', sessionId).maybeSingle();
+    if (!rent.error && rent.data) {
+      session.courtRate = Number(rent.data.court_rate) || 0;
+      session.courtHours = rent.data.court_hours == null ? null : Number(rent.data.court_hours);
+      session.rent = session.endedAt ? Number(rent.data.rent) || 0 : null;
+    }
     return {
-      session: mapSessionFromDB(summary.data),
+      session,
       attendance: attendance.data.map(r => ({ playerId: r.player_id, joinedAt: new Date(r.joined_at).getTime() })),
       matches: matches.data.map(mapMatchFromDB),
       payments: payments.data.map(mapPaymentFromDB),
@@ -927,7 +947,7 @@ const Cloud = (() => {
     init, isConnected, isOnline, testConnection,
     getClub, setClub, getMyClubs,
     onChange, onRequestsChange, onError, onAuthChange, subscribe, unsubscribe,
-    getUser, signIn, signOut,
+    getUser, signIn, signUp, signOut,
     getPlayers, addPlayer, updatePlayer, removePlayer, upsertPlayerBatch,
     getCourts, setCourts, updateCourt,
     getQueue, setQueue, enqueue, dequeue, clearQueue,

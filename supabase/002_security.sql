@@ -9,8 +9,9 @@
 --   • Each club's queue masters are listed in club_qms. A signed-in QM can
 --     change only their own club's players, queue, courts, matches,
 --     settings and payments, and approve/reject that club's requests.
---   • Clubs and their QMs are created by the administrator in the SQL
---     editor (see "ADMIN" at the end of this file). The apps cannot create clubs.
+--   • Clubs and their QMs are managed by the court owner on the Owner page
+--     (/owner/, set up by 004_owner.sql), or in the SQL editor (see "ADMIN"
+--     at the end of this file).
 --   • Players (the publishable key in the player app) find a club by its
 --     code, read its session data and submit requests to it.
 --
@@ -262,7 +263,7 @@ GRANT EXECUTE ON FUNCTION public.cancel_match_request(UUID, TEXT) TO anon, authe
 --   DROP TABLE IF EXISTS qm_users;
 
 -- ═════════════════════════════════════════════════════════════════════
--- ADMIN — run these in the SQL editor when adding clubs (not part of setup)
+-- ADMIN — SQL-editor alternative to the Owner page (not part of setup)
 -- ═════════════════════════════════════════════════════════════════════
 -- 1. Create the QM's login: Dashboard → Authentication → Users → Add user
 --    → Create new user (tick "Auto Confirm User").

@@ -1,0 +1,191 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <meta name="robots" content="noindex">
+  <title>Court Owner — Badminton Queue</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap" rel="stylesheet">
+  <link rel="stylesheet" href="../css/style.css">
+  <link rel="stylesheet" href="owner.css">
+  <script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2/dist/umd/supabase.min.js"></script>
+</head>
+<body>
+
+  <header class="app-header">
+    <div>
+      <h1>🏸 Court Owner</h1>
+      <span class="subtitle">Clubs, queue masters and court rent</span>
+    </div>
+    <div class="owner-header-right">
+      <select id="currency-select" title="Currency shown on this page"></select>
+      <span id="owner-user" class="owner-user"></span>
+      <button id="sign-out-btn" class="btn btn-outline btn-sm" data-action="sign-out" style="display:none">Sign out</button>
+    </div>
+  </header>
+
+  <!-- ═══ Signed out ═══ -->
+  <main id="screen-signin" class="owner-screen">
+    <div class="settings-section owner-narrow">
+      <h4>🔐 Owner sign-in</h4>
+      <p class="owner-note" id="signin-msg">Sign in with the account that is set up as the court owner.</p>
+      <form id="signin-form" class="owner-stack">
+        <input type="email" id="signin-email" placeholder="Email" autocomplete="username" required>
+        <input type="password" id="signin-password" placeholder="Password" autocomplete="current-password" required minlength="6">
+        <div class="flex-gap">
+          <button type="submit" class="btn btn-primary btn-sm">Sign in</button>
+          <button type="button" class="btn btn-outline btn-sm" data-action="sign-up">Create account</button>
+        </div>
+      </form>
+      <p class="owner-note owner-small">Queue masters run their clubs from the <a href="../">Queue Manager</a>.</p>
+    </div>
+  </main>
+
+  <!-- ═══ Signed in, not an owner ═══ -->
+  <main id="screen-not-owner" class="owner-screen" style="display:none">
+    <div class="settings-section owner-narrow">
+      <h4>Not a court owner</h4>
+      <p class="owner-note" id="not-owner-msg"></p>
+      <div id="not-owner-sql" style="display:none">
+        <p class="owner-note">To make this account the owner, run this once in the Supabase SQL editor:</p>
+        <pre class="owner-sql" id="not-owner-sql-text"></pre>
+      </div>
+      <button class="btn btn-outline btn-sm" data-action="sign-out">Sign out</button>
+    </div>
+  </main>
+
+  <!-- ═══ Owner app ═══ -->
+  <div id="screen-app" style="display:none">
+    <nav class="tab-nav">
+      <button class="tab-btn active" data-tab="clubs">Clubs</button>
+      <button class="tab-btn" data-tab="sessions">Sessions</button>
+      <button class="tab-btn" data-tab="rent">Court rent</button>
+      <button class="btn btn-outline btn-sm owner-refresh" data-action="refresh" title="Reload from the cloud">↻ Refresh</button>
+    </nav>
+
+    <!-- Clubs -->
+    <section id="tab-clubs" class="tab-panel active">
+      <div class="settings-section">
+        <h4>➕ New club</h4>
+        <form id="new-club-form" class="schedule-form">
+          <div class="form-group">
+            <label for="nc-name">Club name</label>
+            <input type="text" id="nc-name" maxlength="80" required placeholder="e.g. Smash Club">
+          </div>
+          <div class="form-group">
+            <label for="nc-code">Club code</label>
+            <input type="text" id="nc-code" maxlength="12" required placeholder="SMASH7" pattern="[A-Za-z0-9]{4,12}" title="4–12 letters or digits">
+          </div>
+          <div class="form-group">
+            <label for="nc-rate">Court rate / hour</label>
+            <input type="number" id="nc-rate" min="0" step="0.01" value="0">
+          </div>
+          <div class="flex-gap" style="align-self:flex-end">
+            <button type="submit" class="btn btn-primary btn-sm">Create club</button>
+          </div>
+        </form>
+        <p class="owner-note owner-small">Players type the club code (or scan the QR the queue master shows) to join. It can't be changed later, so posters keep working.</p>
+      </div>
+      <div id="clubs-list"></div>
+    </section>
+
+    <!-- Sessions -->
+    <section id="tab-sessions" class="tab-panel">
+      <div class="flex-gap mb-16 owner-filters">
+        <select id="ses-filter-club" title="Club"></select>
+        <input type="month" id="ses-filter-month" title="Month">
+        <button class="btn btn-outline btn-sm" data-action="clear-session-filters">All time</button>
+        <button class="btn btn-outline btn-sm" data-action="export-sessions" style="margin-left:auto">⬇ CSV</button>
+      </div>
+      <div id="sessions-totals" class="sessions-totals mb-16"></div>
+      <div class="table-wrap"><table>
+        <thead><tr>
+          <th>Date</th><th>Club</th><th>Session</th><th>Time</th>
+          <th class="num">Courts</th><th class="num">Hours</th><th class="num">Rate</th><th class="num">Rent</th>
+          <th class="num">Players</th><th class="num">Games</th><th class="num">Collected</th><th></th>
+        </tr></thead>
+        <tbody id="sessions-body"></tbody>
+      </table></div>
+      <p class="owner-note owner-small">Rent = courts × hours × rate. Hours are the schedule's booked time, or for sessions without set times, how long the session ran, rounded up to the next half hour. Click ✎ to correct a session.</p>
+    </section>
+
+    <!-- Court rent -->
+    <section id="tab-rent" class="tab-panel">
+      <div id="rent-totals" class="sessions-totals mb-16"></div>
+      <div class="table-wrap mb-16"><table>
+        <thead><tr>
+          <th>Club</th><th class="num">Rate / h</th><th class="num">Sessions</th>
+          <th class="num">Rent charged</th><th class="num">Paid</th><th class="num">Owes</th>
+        </tr></thead>
+        <tbody id="balances-body"></tbody>
+      </table></div>
+
+      <div class="settings-section">
+        <h4>💵 Record a rent payment</h4>
+        <form id="rent-payment-form" class="schedule-form">
+          <div class="form-group">
+            <label for="rp-club">Club</label>
+            <select id="rp-club" required></select>
+          </div>
+          <div class="form-group">
+            <label for="rp-amount">Amount</label>
+            <input type="number" id="rp-amount" min="0.01" step="0.01" required>
+          </div>
+          <div class="form-group">
+            <label for="rp-date">Date</label>
+            <input type="date" id="rp-date" required>
+          </div>
+          <div class="form-group">
+            <label for="rp-note">Note</label>
+            <input type="text" id="rp-note" maxlength="200" placeholder="optional">
+          </div>
+          <div class="flex-gap" style="align-self:flex-end">
+            <button type="submit" class="btn btn-success btn-sm">Record</button>
+          </div>
+        </form>
+      </div>
+
+      <h4 class="owner-h4">Payments received</h4>
+      <div class="table-wrap"><table>
+        <thead><tr><th>Date</th><th>Club</th><th class="num">Amount</th><th>Note</th><th></th></tr></thead>
+        <tbody id="rent-payments-body"></tbody>
+      </table></div>
+    </section>
+  </div>
+
+  <!-- ═══ Edit session ═══ -->
+  <div id="session-edit-dialog" class="dialog-overlay">
+    <div class="dialog">
+      <h3 id="se-title">Edit session</h3>
+      <form id="session-edit-form">
+        <p class="owner-note" id="se-meta"></p>
+        <div class="form-row">
+          <div class="form-group">
+            <label for="se-hours">Hours</label>
+            <input type="number" id="se-hours" min="0" max="48" step="0.25" placeholder="auto">
+          </div>
+          <div class="form-group">
+            <label for="se-rate">Rate / court / hour</label>
+            <input type="number" id="se-rate" min="0" step="0.01" required>
+          </div>
+        </div>
+        <p class="session-dialog-note" id="se-preview"></p>
+        <p class="session-dialog-note">Leave hours empty to work them out again from the schedule or the session's length.</p>
+        <div class="dialog-actions">
+          <button type="button" class="btn btn-danger btn-sm" data-action="delete-session" style="margin-right:auto">Delete</button>
+          <button type="button" class="btn btn-outline btn-sm" data-action="close-session-edit">Cancel</button>
+          <button type="submit" class="btn btn-primary btn-sm">Save</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <div id="toast-container"></div>
+
+  <script src="../js/money.js"></script>
+  <script src="../js/dialog.js"></script>
+  <script src="owner-lib.js"></script>
+  <script src="owner.js"></script>
+</body>
+</html>

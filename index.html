@@ -374,7 +374,12 @@
         <input type="email" id="auth-email" placeholder="Email" autocomplete="username">
         <input type="password" id="auth-password" placeholder="Password" autocomplete="current-password">
         <button type="submit" class="btn btn-primary btn-sm">Sign in</button>
+        <button type="button" class="btn btn-outline btn-sm" onclick="App.signUp()" title="New queue master? Create your login, then ask the court owner to add you to your club">Create account</button>
       </form>
+      <p style="color:var(--text-muted);font-size:.8rem;margin-top:10px">
+        New queue master? Create an account, then ask the court owner to add your email to your club.
+        Court owner? Open the <a href="owner/" style="color:var(--accent)">Owner page</a>.
+      </p>
       <div id="auth-signed-in" class="flex-gap" style="display:none">
         <span id="club-picker" style="display:none">
           <select id="club-select" onchange="App.switchClub(this.value)" title="Club you are managing"></select>

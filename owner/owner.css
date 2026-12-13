@@ -1,0 +1,63 @@
+/* Court owner page — builds on ../css/style.css */
+.owner-header-right { margin-left: auto; display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+.owner-header-right select { width: auto; padding: 6px 10px; font-size: .82rem; }
+.owner-user { color: var(--text-muted); font-size: .82rem; }
+
+.owner-screen { padding: 24px; }
+.owner-narrow { max-width: 460px; margin: 40px auto; }
+.owner-stack { display: flex; flex-direction: column; gap: 10px; }
+.owner-note { color: var(--text-muted); font-size: .88rem; line-height: 1.5; margin-bottom: 12px; }
+.owner-small { font-size: .8rem; margin: 10px 0 0; }
+.owner-note a { color: var(--accent); }
+.owner-sql {
+  background: var(--bg); border: 1px solid var(--border); border-radius: 8px;
+  padding: 12px; font-size: .78rem; white-space: pre-wrap; word-break: break-all; margin-bottom: 14px;
+}
+.owner-h4 { margin: 20px 0 10px; font-size: .95rem; }
+
+.tab-nav .owner-refresh { margin-left: auto; align-self: center; }
+.owner-filters select, .owner-filters input { width: auto; }
+input[type="date"] {
+  background: var(--bg); border: 1px solid var(--border); color: var(--text);
+  padding: 8px 12px; border-radius: 8px; font-family: inherit; font-size: .9rem; outline: none;
+}
+
+th.num, td.num { text-align: right; font-variant-numeric: tabular-nums; }
+tr.owner-total td { font-weight: 700; border-top: 2px solid var(--border); }
+
+.owner-club {
+  background: var(--bg-card); border: 1px solid var(--border); border-radius: var(--radius);
+  padding: 16px 18px; margin-bottom: 14px;
+}
+.owner-club-head { display: flex; align-items: baseline; gap: 10px; flex-wrap: wrap; margin-bottom: 4px; }
+.owner-club-head strong { font-size: 1.05rem; }
+.owner-code {
+  font-size: .8rem; font-weight: 700; letter-spacing: .12em; padding: 2px 8px;
+  border-radius: 6px; background: var(--bg-card-alt); border: 1px solid var(--border);
+}
+.owner-club-meta { color: var(--text-muted); font-size: .82rem; margin-bottom: 12px; }
+.owner-club .schedule-form { margin-bottom: 12px; }
+.owner-qms { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; margin-bottom: 10px; }
+.owner-qms-label { font-size: .82rem; color: var(--text-muted); margin-right: 4px; }
+.owner-chip {
+  display: inline-flex; align-items: center; gap: 6px; font-size: .82rem;
+  background: var(--bg-card-alt); border: 1px solid var(--border); border-radius: 999px; padding: 3px 4px 3px 10px;
+}
+.owner-chip button {
+  background: none; border: none; color: var(--text-muted); cursor: pointer; font-size: .9rem;
+  width: 20px; height: 20px; border-radius: 50%; line-height: 1;
+}
+.owner-chip button:hover { color: var(--danger); background: rgba(225,112,85,.12); }
+.owner-club-actions { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
+.owner-club-actions input[type="email"] { width: 240px; }
+.owner-club-actions .btn-danger { margin-left: auto; }
+.icon-btn {
+  background: none; border: 1px solid var(--border); color: var(--text-muted); border-radius: 6px;
+  cursor: pointer; padding: 2px 8px; font-size: .85rem;
+}
+.icon-btn:hover { color: var(--accent); border-color: var(--accent); }
+
+@media (max-width: 700px) {
+  .owner-club-actions input[type="email"] { width: 100%; }
+  .owner-club-actions .btn-danger { margin-left: 0; }
+}

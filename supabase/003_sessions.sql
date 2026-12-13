@@ -1,7 +1,7 @@
 -- Badminton Smart Matching — schedules & sessions
 --
 -- Run after 001_schema.sql and 002_security.sql. Safe to re-run.
--- If you re-run 002_security.sql later, run this file again too: it
+-- If you re-run 002_security.sql later, run this file (and 004) again too: it
 -- tightens two of 002's policies (matches, payments) to check the session.
 --
 -- • schedule: a recurring queueing slot a club runs ("Monday Night,
@@ -116,13 +116,26 @@ CREATE POLICY "read schedules" ON schedules FOR SELECT TO anon, authenticated US
 CREATE POLICY "club qm writes schedules" ON schedules FOR ALL TO authenticated
   USING (public.is_club_qm(club_id)) WITH CHECK (public.is_club_qm(club_id));
 
+DROP POLICY IF EXISTS "club qm adds sessions" ON sessions;
+DROP POLICY IF EXISTS "club qm updates sessions" ON sessions;
+DROP POLICY IF EXISTS "club qm deletes open sessions" ON sessions;
+
 CREATE POLICY "read sessions" ON sessions FOR SELECT TO anon, authenticated USING (true);
-CREATE POLICY "club qm writes sessions" ON sessions FOR ALL TO authenticated
+CREATE POLICY "club qm adds sessions" ON sessions FOR INSERT TO authenticated
+  WITH CHECK (
+    public.is_club_qm(club_id)
+    AND (schedule_id IS NULL OR schedule_id IN (SELECT id FROM schedules WHERE club_id = sessions.club_id))
+  );
+CREATE POLICY "club qm updates sessions" ON sessions FOR UPDATE TO authenticated
   USING (public.is_club_qm(club_id))
   WITH CHECK (
     public.is_club_qm(club_id)
     AND (schedule_id IS NULL OR schedule_id IN (SELECT id FROM schedules WHERE club_id = sessions.club_id))
   );
+-- Ended sessions are the record the court owner bills from: a QM can't delete
+-- them (not even with "Reset → clear cloud data"), only the open one.
+CREATE POLICY "club qm deletes open sessions" ON sessions FOR DELETE TO authenticated
+  USING (public.is_club_qm(club_id) AND ended_at IS NULL);
 
 CREATE OR REPLACE FUNCTION public.session_club(p_session_id UUID)
 RETURNS UUID

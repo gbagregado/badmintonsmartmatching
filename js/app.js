@@ -224,7 +224,26 @@ const App = (() => {
     if (clubs.length) toast(`Signed in — ${Cloud.getClub().name}`, 'success');
     else Dialog.alert({
       title: 'No club for this account',
-      message: 'You are signed in, but this account is not a queue master of any club yet. Ask the administrator to add you to a club.',
+      message: `You are signed in, but this account is not a queue master of any club yet. Ask the court owner to add ${email} to your club.`,
+    });
+  }
+
+  async function signUp() {
+    const email = document.getElementById('auth-email').value.trim();
+    const password = document.getElementById('auth-password').value;
+    if (!email || password.length < 6) return toast('Enter your email and a password of at least 6 characters', 'warning');
+    const { error, session } = await Cloud.signUp(email, password);
+    if (error) return toast(`Could not create the account: ${error.message}`, 'error');
+    document.getElementById('auth-password').value = '';
+    if (session) {
+      await loadClubs();
+      renderAuth();
+    }
+    Dialog.alert({
+      title: 'Account created',
+      message: session
+        ? `Next, ask the court owner to add ${email} to your club. Then sign in again (or reload) to start.`
+        : `We sent a confirmation link to ${email}. Open it, then ask the court owner to add ${email} to your club and sign in here.`,
     });
   }
 
@@ -1975,6 +1994,7 @@ const App = (() => {
         <div class="stat-card"><div class="stat-value">${esc(money(s.shuttleCharged))}</div><div class="stat-label">Shuttle</div></div>
         <div class="stat-card"><div class="stat-value money-paid">${esc(money(s.collected))}</div><div class="stat-label">Collected</div></div>
         <div class="stat-card"><div class="stat-value money-owed">${esc(money(owedNow))}</div><div class="stat-label">Still owed (now)</div></div>
+        ${s.rent != null ? `<div class="stat-card" title="${esc(`${s.courtCount} courts × ${s.courtHours ?? 0} h × ${money(s.courtRate)}`)}"><div class="stat-value">${esc(money(s.rent))}</div><div class="stat-label">Court rent</div></div>` : ''}
       </div>
 
       <div class="report-section">
@@ -2221,7 +2241,7 @@ const App = (() => {
     refreshJoinRequests, approveJoinRequest, rejectJoinRequest, addPlayerToQueue, removeFromQueue,
     refreshMatchRequests, approveMatchRequestSet, rejectMatchRequestSet, refreshAllRequests,
     saveSettings, previewCurrency, exportData, importData, resetData, loadDemoData,
-    signIn, signOut, switchClub,
+    signIn, signUp, signOut, switchClub,
     openSessionDialog, applySessionSchedule, closeSessionDialog, confirmStartSession, endSession,
     saveSchedule, resetScheduleForm,
     loadSessions, clearSessionFilters, closeSessionReport, exportSessionCsv,
