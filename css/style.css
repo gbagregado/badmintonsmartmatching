@@ -215,6 +215,11 @@ tr:hover td { background: rgba(108, 92, 231, .05); }
   border-radius: 6px;
   display: inline-block;
 }
+.court-timer.stale {
+  color: var(--danger);
+  background: rgba(225,112,85,.12);
+}
+.court-actions { display: flex; gap: 8px; justify-content: center; flex-wrap: wrap; }
 
 /* ── Buttons ──────────────────────────────────────── */
 .btn {
@@ -264,7 +269,7 @@ tr:hover td { background: rgba(108, 92, 231, .05); }
   text-transform: uppercase;
   letter-spacing: .3px;
 }
-input[type="text"], input[type="number"], select {
+input[type="text"], input[type="number"], input[type="email"], input[type="password"], select {
   background: var(--bg);
   border: 1px solid var(--border);
   color: var(--text);

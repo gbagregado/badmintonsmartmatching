@@ -1,6 +1,8 @@
 /**
  * Seed script — populates the app with realistic test data for demo purposes.
- * Load this AFTER storage.js and BEFORE app.js, or run once manually.
+ * Load this AFTER storage.js and BEFORE app.js. Only runs when the queue master
+ * clicks "Load Demo Data" — never automatically, so demo players can't leak
+ * into the live database.
  */
 const Seed = (() => {
 
@@ -33,9 +35,12 @@ const Seed = (() => {
     return seed();
   }
 
+  /** Replace ALL local data with demo data (local only — the caller pushes it to the cloud if wanted). */
   function force() {
-    DB.resetAll();
-    return seed();
+    return DB.localOnly(() => {
+      DB.resetAll();
+      return seed();
+    });
   }
 
   function seed() {

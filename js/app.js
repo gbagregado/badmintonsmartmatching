@@ -8,59 +8,122 @@ const App = (() => {
 
   // ── Initialization ───────────────────────────────────
   async function init() {
-    // Initialize Cloud (Supabase) if available
-    if (typeof Cloud !== 'undefined') {
-      Cloud.init();
-      // Wait a moment for connection test
-      await new Promise(r => setTimeout(r, 300));
+    bindEvents();
 
-      if (Cloud.isConnected()) {
-        // Try pulling from cloud first
-        const pulled = await DB.syncFromCloud();
-        if (pulled) {
-          console.log('[App] Loaded data from Supabase');
-        }
-        // Subscribe to real-time changes
-        Cloud.onChange(async (table) => {
-          console.log(`[App] Real-time update on: ${table}`);
-          await DB.syncFromCloud();
-          render();
-          updateSyncBadge(true);
-        });
-        Cloud.subscribe();
-      }
-      updateSyncBadge(Cloud.isConnected());
-      // Load join requests on startup
-      if (Cloud.isConnected()) {
-        refreshJoinRequests();
-        refreshMatchRequests();
-      }
+    if (typeof Cloud !== 'undefined') {
+      Cloud.onError(reportCloudError);
+      Cloud.onAuthChange(() => { updateSyncBadge(); renderAuth(); });
+      // Wait for the real connection test (no fixed timeout)
+      const ok = await Cloud.init();
+      if (ok) await onCloudConnected();
+      else scheduleReconnect();
     }
 
     const db = DB.get();
-    // Initialize courts if not set
+    // Initialize courts if not set (demo data is never loaded automatically)
     if (db.courts.length === 0) {
       DB.initCourts(db.settings.courtCount);
     }
-    // Auto-seed demo data on first run
-    if (db.players.length === 0 && typeof Seed !== 'undefined') {
-      Seed.run();
-    }
-    bindEvents();
+    updateSyncBadge();
+    renderAuth();
     switchTab('dashboard');
-    render();
   }
 
-  function updateSyncBadge(isOnline) {
+  async function onCloudConnected() {
+    const pulled = await DB.syncFromCloud();
+    if (pulled) console.log('[App] Loaded data from Supabase');
+
+    // Coalesce bursts of realtime events (one finished match = several row changes)
+    let pullTimer = null;
+    Cloud.onChange((table) => {
+      console.log(`[App] Real-time update on: ${table}`);
+      clearTimeout(pullTimer);
+      pullTimer = setTimeout(async () => {
+        if (await DB.syncFromCloud()) render();
+      }, 300);
+    });
+    let reqTimer = null;
+    Cloud.onRequestsChange(() => {
+      clearTimeout(reqTimer);
+      reqTimer = setTimeout(refreshAllRequests, 300);
+    });
+    Cloud.subscribe();
+    updateSyncBadge();
+    refreshAllRequests();
+  }
+
+  let _reconnectTimer = null;
+  function scheduleReconnect() {
+    if (_reconnectTimer) return;
+    _reconnectTimer = setInterval(async () => {
+      if (!(await Cloud.testConnection())) return;
+      clearInterval(_reconnectTimer);
+      _reconnectTimer = null;
+      await onCloudConnected();
+      render();
+      toast('Reconnected to cloud', 'success');
+    }, 30000);
+  }
+
+  function refreshAllRequests() {
+    refreshJoinRequests();
+    refreshMatchRequests();
+  }
+
+  let _lastCloudErrorToast = 0;
+  function reportCloudError(label, error) {
+    const now = Date.now();
+    if (now - _lastCloudErrorToast < 5000) return; // don't spam on a burst of failures
+    _lastCloudErrorToast = now;
+    const denied = error?.code === '42501' || /row-level security|permission/i.test(error?.message || '');
+    toast(denied
+      ? 'Cloud rejected the change — sign in as queue master (Settings)'
+      : `Cloud sync failed (${label}) — saved on this device only`, 'error');
+  }
+
+  function updateSyncBadge() {
     const badge = document.getElementById('sync-badge');
     if (!badge) return;
-    if (isOnline) {
+    const online = typeof Cloud !== 'undefined' && Cloud.isConnected();
+    if (online) {
+      const user = Cloud.getUser();
       badge.className = 'sync-badge online';
-      badge.textContent = '☁️ Synced';
+      badge.textContent = user ? '☁️ Synced' : '☁️ Synced · not signed in';
+      badge.title = user ? `Signed in as ${user.email}` : 'Sign in under Settings to make changes';
     } else {
       badge.className = 'sync-badge offline';
       badge.textContent = '💾 Local Only';
+      badge.title = '';
     }
+  }
+
+  // ── Queue master sign-in ─────────────────────────────
+  function renderAuth() {
+    const el = document.getElementById('auth-status');
+    if (!el || typeof Cloud === 'undefined') return;
+    const user = Cloud.getUser();
+    document.getElementById('auth-signed-in').style.display = user ? '' : 'none';
+    document.getElementById('auth-signed-out').style.display = user ? 'none' : '';
+    el.textContent = user ? `Signed in as ${user.email}` : 'Not signed in';
+  }
+
+  async function signIn() {
+    const email = document.getElementById('auth-email').value.trim();
+    const password = document.getElementById('auth-password').value;
+    if (!email || !password) return toast('Enter email and password', 'warning');
+    const { error } = await Cloud.signIn(email, password);
+    if (error) return toast(`Sign-in failed: ${error.message}`, 'error');
+    document.getElementById('auth-password').value = '';
+    toast('Signed in', 'success');
+    updateSyncBadge();
+    renderAuth();
+  }
+
+  async function signOut() {
+    await Cloud.signOut();
+    toast('Signed out', 'info');
+    updateSyncBadge();
+    renderAuth();
   }
 
   // ── Navigation ───────────────────────────────────────
@@ -125,10 +188,16 @@ const App = (() => {
             <div class="court-team">${esc(teamANames)}</div>
             <div class="court-vs">VS</div>
             <div class="court-team">${esc(teamBNames)}</div>
-            <div class="court-timer" data-started="${match.startedAt}">⏱ ${formatDuration(Date.now() - match.startedAt)}</div>
-            <button class="btn btn-sm btn-finish" onclick="App.openScoreDialog('${match.id}')">
-              Enter Score
-            </button>
+            ${timerHtml(match.startedAt)}
+            <div class="court-actions">
+              <button class="btn btn-sm btn-finish" data-action="score" data-id="${esc(match.id)}">
+                Enter Score
+              </button>
+              <button class="btn btn-sm btn-outline" data-action="cancel-match" data-id="${esc(match.id)}"
+                title="End without a score — no rating change or shuttle fee">
+                Cancel
+              </button>
+            </div>
           </div>`;
       } else {
         content = `<div class="court-empty">Available</div>`;
@@ -161,7 +230,7 @@ const App = (() => {
     const available = db.players.filter(p => !playingIds.has(p.id));
 
     const playerOptions = available.map(p =>
-      `<option value="${p.id}">${esc(p.name)} (${esc(p.skillLevel)})</option>`
+      `<option value="${esc(p.id)}">${esc(p.name)} (${esc(p.skillLevel)})</option>`
     ).join('');
     const emptyOption = `<option value="">— pick player —</option>`;
 
@@ -190,7 +259,7 @@ const App = (() => {
       const prev = courtSel.value;
       const availCourts = db.courts.filter(c => c.status === 'available');
       courtSel.innerHTML = availCourts.length
-        ? availCourts.map(c => `<option value="${c.id}">${esc(c.name)}</option>`).join('')
+        ? availCourts.map(c => `<option value="${esc(c.id)}">${esc(c.name)}</option>`).join('')
         : `<option value="">No courts available</option>`;
       if (prev && availCourts.find(c => c.id === prev)) courtSel.value = prev;
     }
@@ -305,9 +374,7 @@ const App = (() => {
 
     // ── FairnessEngine supplemental checks (rest, exclusions, frequency) ──
     try {
-      const exclusions = typeof Cloud !== 'undefined' && Cloud.isConnected
-        ? {} // async — skip here, shown separately in match requests panel
-        : {};
+      const exclusions = {}; // loaded async — shown in the match requests panel instead
       const recentForFairness = db.matches.slice(0, 20).map(m => ({
         team_a: m.teamA, team_b: m.teamB, is_active: false, ended_at: m.endedAt ? new Date(m.endedAt).toISOString() : null,
       }));
@@ -362,7 +429,7 @@ const App = (() => {
     const qualityLabel = quality === 'good' ? '✅ Good match — well balanced, no issues.'
       : quality === 'fair' ? '⚡ Fair match — slight imbalance but playable.'
       : '⚠️ Poor match — significant issues found. Review before proceeding.';
-    const flagsHtml = flags.map(f => `<div class="analysis-flag ${f.level}">${f.icon} ${f.text}</div>`).join('');
+    const flagsHtml = flags.map(f => `<div class="analysis-flag ${esc(f.level)}">${f.icon} ${esc(f.text)}</div>`).join('');
     const html = `
       <div class="analysis-section">
         <h4>Teams</h4>
@@ -391,16 +458,18 @@ const App = (() => {
     _pendingManualMatch = null;
     document.getElementById('analysis-dialog').classList.remove('open');
     const match = DB.createMatch(courtId, teamA, teamB);
-    if (match) {
-      DB.saveMatchAnalysis({
-        id: crypto.randomUUID(),
-        matchId: match.id,
-        source: 'manual',
-        createdAt: Date.now(),
-        courtId, teamA, teamB,
-        ...analysisData,
-      });
+    if (!match) {
+      render();
+      return toast('That court is no longer available', 'warning');
     }
+    DB.saveMatchAnalysis({
+      id: crypto.randomUUID(),
+      matchId: match.id,
+      source: 'manual',
+      createdAt: Date.now(),
+      courtId, teamA, teamB,
+      ...analysisData,
+    });
     toast('Match started!', 'success');
     render();
   }
@@ -449,9 +518,9 @@ const App = (() => {
         <td>${streakStr}</td>
         <td>${statusBadge}</td>
         <td>
-          ${!inMatch && !inQueue ? `<button class="btn btn-xs btn-queue" onclick="App.enqueuePlayer('${p.id}')">+ Queue</button>` : ''}
-          ${inQueue ? `<button class="btn btn-xs btn-dequeue" onclick="App.dequeuePlayer('${p.id}')">- Queue</button>` : ''}
-          <button class="btn btn-xs btn-danger" onclick="App.confirmRemovePlayer('${p.id}', '${esc(p.name)}')">✕</button>
+          ${!inMatch && !inQueue ? `<button class="btn btn-xs btn-queue" data-action="enqueue" data-id="${esc(p.id)}">+ Queue</button>` : ''}
+          ${inQueue ? `<button class="btn btn-xs btn-dequeue" data-action="dequeue" data-id="${esc(p.id)}">- Queue</button>` : ''}
+          ${!inMatch ? `<button class="btn btn-xs btn-danger" data-action="remove-player" data-id="${esc(p.id)}">✕</button>` : ''}
         </td>
       </tr>`;
     }).join('');
@@ -474,7 +543,7 @@ const App = (() => {
       const waitStr = waitMins >= 60 ? `${Math.floor(waitMins/60)}h ${waitMins%60}m` : `${waitMins}m`;
       const gamesStr = qEntry.gamesPlayedToday || 0;
       return `
-        <div class="queue-item" data-id="${qEntry.id}">
+        <div class="queue-item" data-id="${esc(qEntry.id)}">
           <span class="queue-pos">${i + 1}</span>
           <span class="queue-name">${esc(p.name)}</span>
           <span class="level-badge level-${p.skillLevel.replace('+','p')}">${esc(p.skillLevel)}</span>
@@ -482,9 +551,9 @@ const App = (() => {
           <span class="queue-wait" title="Wait time">⏱ ${waitStr}</span>
           <span class="queue-games" title="Games played today">🎮 ${gamesStr}</span>
           <div class="queue-actions">
-            ${i > 0 ? `<button class="btn btn-xs" onclick="App.moveInQueue('${qEntry.id}', -1)">▲</button>` : ''}
-            ${i < db.queue.length - 1 ? `<button class="btn btn-xs" onclick="App.moveInQueue('${qEntry.id}', 1)">▼</button>` : ''}
-            <button class="btn btn-xs btn-danger" onclick="App.dequeuePlayer('${qEntry.id}')">✕</button>
+            ${i > 0 ? `<button class="btn btn-xs" data-action="move-up" data-id="${esc(qEntry.id)}">▲</button>` : ''}
+            ${i < db.queue.length - 1 ? `<button class="btn btn-xs" data-action="move-down" data-id="${esc(qEntry.id)}">▼</button>` : ''}
+            <button class="btn btn-xs btn-danger" data-action="dequeue" data-id="${esc(qEntry.id)}">✕</button>
           </div>
         </div>`;
     }).join('');
@@ -637,7 +706,7 @@ const App = (() => {
       const teamBStr = (a.teamBPlayers||[]).map(p => `${esc(p.name)} (${esc(p.level)})`).join(' & ')
         || (a.teamB||[]).map(id => { const p = db.players.find(pl => pl.id === id); return p ? esc(p.name) : 'Unknown'; }).join(' & ');
       const critFlags = (a.flags||[]).filter(f => f.level === 'danger' || f.level === 'warning').slice(0, 2);
-      const flagsHtml = critFlags.map(f => `<div class="log-flag-mini ${f.level}">${f.icon} ${f.text}</div>`).join('');
+      const flagsHtml = critFlags.map(f => `<div class="log-flag-mini ${esc(f.level)}">${esc(f.icon)} ${esc(f.text)}</div>`).join('');
       return `
         <div class="analysis-log-entry ${a.quality}">
           <div class="log-entry-header">
@@ -674,7 +743,7 @@ const App = (() => {
       const currentVal = paySelect.value;
       paySelect.innerHTML = db.players
         .sort((a, b) => a.name.localeCompare(b.name))
-        .map(p => `<option value="${p.id}">${esc(p.name)}</option>`)
+        .map(p => `<option value="${esc(p.id)}">${esc(p.name)}</option>`)
         .join('');
       if (currentVal && db.players.find(p => p.id === currentVal)) {
         paySelect.value = currentVal;
@@ -708,7 +777,7 @@ const App = (() => {
           <td>$${totalPaid.toFixed(2)}</td>
           <td><span class="badge ${balanceClass}">${balanceStr}</span></td>
           <td>
-            ${balance > 0 ? `<button class="btn btn-xs btn-success" onclick="App.settlePlayer('${p.id}')">Settle</button>` : ''}
+            ${balance > 0 ? `<button class="btn btn-xs btn-success" data-action="settle" data-id="${esc(p.id)}">Settle</button>` : ''}
           </td>
         </tr>`;
       }).join('');
@@ -738,7 +807,7 @@ const App = (() => {
             return `<div class="payment-log-item">
               <span class="payment-log-icon">${icon}</span>
               <span class="payment-log-name">${name}</span>
-              <span class="payment-log-amount ${pm.type}">${sign}$${pm.amount.toFixed(2)}</span>
+              <span class="payment-log-amount ${esc(pm.type)}">${sign}$${Number(pm.amount).toFixed(2)}</span>
               <span class="payment-log-note">${esc(pm.note || '')}</span>
               <span class="payment-log-date">${date}</span>
             </div>`;
@@ -755,6 +824,7 @@ const App = (() => {
     document.getElementById('set-mode').value = s.gameMode;
     document.getElementById('set-shuttle-cost').value = s.shuttleCost;
     document.getElementById('set-challenge').value = s.challengeFactor;
+    document.getElementById('set-max-points').value = s.maxPointsPerSet;
     document.getElementById('challenge-val').textContent = Math.round(s.challengeFactor * 100) + '%';
   }
 
@@ -770,12 +840,12 @@ const App = (() => {
     render();
   }
 
-  function confirmRemovePlayer(id, name) {
-    if (confirm(`Remove ${name} from the app?`)) {
-      DB.removePlayer(id);
-      toast(`${name} removed`, 'info');
-      render();
-    }
+  function confirmRemovePlayer(id) {
+    const name = playerName(id, DB.get());
+    if (!confirm(`Remove ${name} from the app?`)) return;
+    if (!DB.removePlayer(id)) return toast(`${name} is in a match — finish it first`, 'warning');
+    toast(`${name} removed`, 'info');
+    render();
   }
 
   function enqueuePlayer(id) {
@@ -795,11 +865,7 @@ const App = (() => {
     const inMatch = new Set();
     db.activeMatches.forEach(m => [...m.teamA, ...m.teamB].forEach(id => inMatch.add(id)));
     const queueIds = new Set(db.queue.map(q => q.id));
-    db.players.forEach(p => {
-      if (!queueIds.has(p.id) && !inMatch.has(p.id)) {
-        DB.enqueue(p.id);
-      }
-    });
+    DB.enqueueMany(db.players.filter(p => !queueIds.has(p.id) && !inMatch.has(p.id)).map(p => p.id));
     toast('All available players queued', 'success');
     render();
   }
@@ -821,7 +887,6 @@ const App = (() => {
   }
 
   function autoAssign() {
-    const db = DB.get();
     const proposals = Matchmaker.findMatches();
     if (proposals.length === 0) {
       toast('No matches available', 'warning');
@@ -829,9 +894,9 @@ const App = (() => {
       return;
     }
     for (const { courtId, teamA, teamB } of proposals) {
+      const analysisData = getAnalysisData(teamA, teamB, courtId, DB.get());
       const match = DB.createMatch(courtId, teamA, teamB);
       if (match) {
-        const analysisData = getAnalysisData(teamA, teamB, courtId, db);
         DB.saveMatchAnalysis({
           id: crypto.randomUUID(),
           matchId: match.id,
@@ -875,38 +940,20 @@ const App = (() => {
     if (scoreA === scoreB) {
       return toast('Scores cannot be tied', 'warning');
     }
+    const problem = scoreProblem(scoreA, scoreB, Number(DB.get().settings.maxPointsPerSet) || 21);
+    if (problem && !confirm(`${problem}\n\nSave this score anyway?`)) return;
 
-    // Get match players before finishing (so we can re-queue them)
-    const db = DB.get();
-    const match = db.activeMatches.find(m => m.id === matchId);
-    const matchPlayerIds = match ? [...match.teamA, ...match.teamB] : [];
-
-    DB.finishMatch(matchId, scoreA, scoreB);
+    // finishMatch updates ratings, history snapshots and the court (locally + cloud)
+    const match = DB.finishMatch(matchId, scoreA, scoreB);
+    if (!match) {
+      dialog.classList.remove('open');
+      return toast('Match not found — it may have been finished on another device', 'warning');
+    }
     DB.chargeMatch(matchId);
 
-    // Save ELO snapshots + sync balances for all players involved
-    if (Cloud.isConnected() && match) {
-      const freshDb = DB.get();
-      const finishedMatch = freshDb.matches.find(m => m.id === matchId);
-      [...match.teamA, ...match.teamB].forEach(pid => {
-        const player = freshDb.players.find(p => p.id === pid);
-        if (player) Cloud.saveRatingSnapshot(pid, player.rating, matchId);
-        Cloud.syncPlayerBalance(pid, DB.getPlayerBalance(pid, freshDb));
-      });
-    }
-
-    // Auto re-queue finished players at the back of the line
-    // Increment their gamesPlayedToday counter
-    for (const pid of matchPlayerIds) {
-      DB.enqueue(pid);
-      // Update games played today for the new queue entry
-      DB.update(data => {
-        const qEntry = data.queue.find(q => q.id === pid);
-        if (qEntry) {
-          qEntry.gamesPlayedToday = (qEntry.gamesPlayedToday || 0) + 1;
-        }
-      });
-    }
+    // Auto re-queue finished players at the back of the line.
+    // gamesPlayedToday is derived from today's match history inside DB.enqueue.
+    DB.enqueueMany([...match.teamA, ...match.teamB]);
 
     dialog.classList.remove('open');
     toast('Match completed! Players re-queued.', 'success');
@@ -920,6 +967,34 @@ const App = (() => {
         autoAssign();
       }
     }, 500);
+  }
+
+  /**
+   * Returns a warning if the score doesn't look like a completed badminton game
+   * (to `target`, win by 2, capped at target + 9 — 30 for a 21-point game), else null.
+   */
+  function scoreProblem(a, b, target) {
+    const hi = Math.max(a, b), lo = Math.min(a, b);
+    const cap = target + 9;
+    if (hi < target) return `The winning score is below ${target}.`;
+    if (hi > cap) return `Scores above ${cap} aren't possible in a ${target}-point game.`;
+    if (hi === cap) return lo >= cap - 2 ? null : (hi - lo >= 2 ? `At ${cap} points the game should already have ended.` : null);
+    if (hi > target && hi - lo !== 2) return `Past ${target}, a game ends as soon as one side leads by 2.`;
+    if (hi === target && lo > target - 2) return `At ${target}–${lo} the game isn't over yet (win by 2).`;
+    return null;
+  }
+
+  function cancelMatch(matchId) {
+    const db = DB.get();
+    const match = db.activeMatches.find(m => m.id === matchId);
+    if (!match) return;
+    const court = db.courts.find(c => c.id === match.courtId);
+    const names = [...match.teamA, ...match.teamB].map(id => playerName(id, db)).join(', ');
+    if (!confirm(`Cancel the match on ${court?.name || 'this court'}?\n\n${names}\n\n`
+      + 'No score, rating change or shuttle fee will be recorded. Players go back to the queue.')) return;
+    if (!DB.cancelMatch(matchId)) return toast('Match not found — it may have ended on another device', 'warning');
+    toast('Match cancelled — court is free', 'info');
+    render();
   }
 
   function closeScoreDialog() {
@@ -948,9 +1023,8 @@ const App = (() => {
           el.innerHTML = `<div class="qr-fallback"><a href="${esc(url)}" target="_blank">${esc(url)}</a></div>`;
         }
       } else {
-        // Fallback: use Google Charts API to generate QR
-        const encoded = encodeURIComponent(url);
-        el.innerHTML = `<img src="https://chart.googleapis.com/chart?chs=220x220&cht=qr&chl=${encoded}&choe=UTF-8" width="220" height="220" alt="QR Code">`;
+        // QR library failed to load — show the link instead
+        el.innerHTML = `<div class="qr-fallback"><a href="${esc(url)}" target="_blank" rel="noopener">${esc(url)}</a></div>`;
       }
     }
     document.getElementById('qr-modal').classList.add('open');
@@ -980,6 +1054,7 @@ const App = (() => {
     if (!list)      return;
 
     const db = DB.get();
+    _joinRequests = new Map([...regRequests, ...queueRequests, ...leaveRequests].map(r => [String(r.id), r]));
     let html = '';
     let sectionCount = 0;
 
@@ -989,16 +1064,16 @@ const App = (() => {
       html += leaveRequests.map(req => {
         const time = new Date(req.created_at).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
         const inQueue = db.queue.some(q => q.id === req.player_id);
-        return `<div class="join-request-card leave-req-card" id="req-${req.id}">
+        return `<div class="join-request-card leave-req-card" id="req-${esc(req.id)}">
           <div class="join-req-info">
             <div class="join-req-name">${esc(req.display_name)}</div>
             <div class="join-req-meta">${inQueue ? '⏳ In queue' : '✅ Not in queue'} · ${time}</div>
           </div>
           <div class="join-req-actions">
             ${inQueue
-              ? `<button class="btn btn-xs btn-warning" onclick="App.removeFromQueue('${req.id}','${req.player_id}','${esc(req.display_name)}')">Remove</button>`
+              ? `<button class="btn btn-xs btn-warning" data-action="req-remove-queue" data-id="${esc(req.id)}">Remove</button>`
               : `<span style="color:var(--text-muted);font-size:.78rem">Already removed</span>`}
-            <button class="btn btn-xs btn-danger" onclick="App.rejectJoinRequest('${req.id}')">✕</button>
+            <button class="btn btn-xs btn-danger" data-action="req-reject" data-id="${esc(req.id)}">✕</button>
           </div>
         </div>`;
       }).join('');
@@ -1011,7 +1086,7 @@ const App = (() => {
       html += queueRequests.map(req => {
         const time = new Date(req.created_at).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
         const alreadyInQueue = db.queue.some(q => q.id === req.player_id);
-        return `<div class="join-request-card queue-req-card" id="req-${req.id}">
+        return `<div class="join-request-card queue-req-card" id="req-${esc(req.id)}">
           <div class="join-req-info">
             <div class="join-req-name">${esc(req.display_name)}</div>
             <div class="join-req-meta">Level: <strong>${esc(req.skill_level)}</strong> · ${time}</div>
@@ -1019,8 +1094,8 @@ const App = (() => {
           <div class="join-req-actions">
             ${alreadyInQueue
               ? `<span style="color:var(--text-muted);font-size:.78rem">Already in queue</span>`
-              : `<button class="btn btn-xs btn-success" onclick="App.addPlayerToQueue('${req.id}','${req.player_id}','${esc(req.display_name)}')">+ Add to Queue</button>`}
-            <button class="btn btn-xs btn-danger" onclick="App.rejectJoinRequest('${req.id}')">✕</button>
+              : `<button class="btn btn-xs btn-success" data-action="req-add-queue" data-id="${esc(req.id)}">+ Add to Queue</button>`}
+            <button class="btn btn-xs btn-danger" data-action="req-reject" data-id="${esc(req.id)}">✕</button>
           </div>
         </div>`;
       }).join('');
@@ -1032,7 +1107,7 @@ const App = (() => {
       html += `<div class="req-section-label" style="margin-top:${sectionCount ? 14 : 0}px">👤 Registration Requests</div>`;
       html += regRequests.map(req => {
         const time = new Date(req.created_at).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
-        return `<div class="join-request-card" id="req-${req.id}">
+        return `<div class="join-request-card" id="req-${esc(req.id)}">
           <div class="join-req-info">
             <div class="join-req-name">${esc(req.display_name)}</div>
             <div class="join-req-meta">
@@ -1043,12 +1118,12 @@ const App = (() => {
             </div>
           </div>
           <div class="join-req-actions">
-            <select id="link-player-${req.id}" class="join-req-player-select">
+            <select id="link-player-${esc(req.id)}" class="join-req-player-select">
               <option value="">— New player —</option>
-              ${db.players.map(p => `<option value="${p.id}">${esc(p.name)}</option>`).join('')}
+              ${db.players.map(p => `<option value="${esc(p.id)}">${esc(p.name)}</option>`).join('')}
             </select>
-            <button class="btn btn-xs btn-success" onclick="App.approveJoinRequest('${req.id}','${esc(req.display_name)}','${esc(req.skill_level)}')">✓ Approve</button>
-            <button class="btn btn-xs btn-danger"  onclick="App.rejectJoinRequest('${req.id}')">✕</button>
+            <button class="btn btn-xs btn-success" data-action="req-approve" data-id="${esc(req.id)}">✓ Approve</button>
+            <button class="btn btn-xs btn-danger"  data-action="req-reject" data-id="${esc(req.id)}">✕</button>
           </div>
         </div>`;
       }).join('');
@@ -1057,26 +1132,28 @@ const App = (() => {
     list.innerHTML = html || '<div class="empty-state">No pending requests.</div>';
   }
 
-  async function addPlayerToQueue(requestId, playerId, displayName) {
-    if (!playerId) return toast('Player not linked', 'warning');
-    DB.enqueue(playerId);
-    await Cloud.approveJoinRequest(requestId, playerId);
-    if (Cloud.isConnected()) await Cloud.setQueue(DB.get().queue);
+  // Requests shown in the panel, by id — buttons pass only the id, never user-entered text.
+  let _joinRequests = new Map();
+  let _matchRequests = new Map();
+
+  async function addPlayerToQueue(requestId) {
+    const req = _joinRequests.get(String(requestId));
+    if (!req?.player_id) return toast('Player not linked', 'warning');
+    if (!DB.get().players.some(p => p.id === req.player_id)) return toast('Unknown player — refresh and try again', 'warning');
+    DB.enqueue(req.player_id);
+    await Cloud.approveJoinRequest(req.id, req.player_id);
     document.getElementById(`req-${requestId}`)?.remove();
-    toast(`${displayName} added to queue!`, 'success');
+    toast(`${req.display_name} added to queue!`, 'success');
     render();
   }
 
-  async function removeFromQueue(requestId, playerId, displayName) {
-    if (!playerId) return toast('Player ID missing', 'warning');
-    DB.dequeue(playerId);
-    await Cloud.approveJoinRequest(requestId, playerId);
-    if (Cloud.isConnected()) {
-      const db = DB.get();
-      await Cloud.setQueue(db.queue);
-    }
+  async function removeFromQueue(requestId) {
+    const req = _joinRequests.get(String(requestId));
+    if (!req?.player_id) return toast('Player ID missing', 'warning');
+    DB.dequeue(req.player_id);
+    await Cloud.approveJoinRequest(req.id, req.player_id);
     document.getElementById(`req-${requestId}`)?.remove();
-    toast(`${displayName} removed from queue`, 'success');
+    toast(`${req.display_name} removed from queue`, 'success');
     render();
   }
 
@@ -1094,6 +1171,7 @@ const App = (() => {
     if (!requests.length) { list.innerHTML = ''; return; }
 
     const db        = DB.get();
+    _matchRequests = new Map(requests.map(r => [String(r.id), r]));
     const exclusions = await Cloud.getExclusionsMap();
     const recent     = await Cloud.getMatchHistory(20);
 
@@ -1119,32 +1197,32 @@ const App = (() => {
       const overallClass = flags?.overall === 'violation' ? 'violation' : flags?.overall === 'warning' ? 'warning' : 'ok';
       const flagsHtml = flags ? FairnessEngine.renderFlags(flags) : '';
 
-      return `<div class="match-req-card fairness-${overallClass}" id="mreq-${req.id}">
+      return `<div class="match-req-card fairness-${overallClass}" id="mreq-${esc(req.id)}">
         <div class="match-req-header">
           <div class="match-req-teams">
             <span class="match-req-team-a">${names(teamA)}</span>
             <span class="match-req-vs">vs</span>
             <span class="match-req-team-b">${names(teamB)}</span>
           </div>
-          <div class="match-req-time">${time}</div>
+          <div class="match-req-time">${esc(time)}</div>
         </div>
         <div class="match-req-flags">${flagsHtml}</div>
         <div class="match-req-actions">
-          <button class="btn btn-xs btn-success" onclick="App.approveMatchRequestSet('${req.id}','${teamA.join(',')}','${teamB.join(',')}')">✓ Add to Queue</button>
-          <button class="btn btn-xs btn-danger" onclick="App.rejectMatchRequestSet('${req.id}')">✕ Reject</button>
+          <button class="btn btn-xs btn-success" data-action="mreq-approve" data-id="${esc(req.id)}">✓ Add to Queue</button>
+          <button class="btn btn-xs btn-danger" data-action="mreq-reject" data-id="${esc(req.id)}">✕ Reject</button>
         </div>
       </div>`;
     }).join('');
   }
 
-  async function approveMatchRequestSet(requestId, teamAStr, teamBStr) {
-    const teamA = teamAStr.split(',').filter(Boolean);
-    const teamB = teamBStr.split(',').filter(Boolean);
-    const allPlayers = [...teamA, ...teamB];
+  async function approveMatchRequestSet(requestId) {
+    const req = _matchRequests.get(String(requestId));
+    if (!req) return toast('Request not found — refresh and try again', 'warning');
+    const known = new Set(DB.get().players.map(p => p.id));
+    const allPlayers = [...(req.team_a || []), ...(req.team_b || [])].filter(id => known.has(id));
     // Add all players to queue (as a set — they come in together)
-    for (const pid of allPlayers) DB.enqueue(pid);
+    DB.enqueueMany(allPlayers);
     await Cloud.approveMatchRequest(requestId);
-    if (Cloud.isConnected()) await Cloud.setQueue(DB.get().queue);
     document.getElementById(`mreq-${requestId}`)?.remove();
     toast('Set request approved — players added to queue!', 'success');
     render();
@@ -1156,18 +1234,19 @@ const App = (() => {
     toast('Set request rejected.', 'info');
   }
 
-  async function approveJoinRequest(requestId, displayName, skillLevel) {
+  async function approveJoinRequest(requestId) {
+    const req = _joinRequests.get(String(requestId));
+    if (!req) return toast('Request not found — refresh and try again', 'warning');
+    const displayName = String(req.display_name || '').trim();
+    const skillLevel = DB.LEVELS.includes(req.skill_level) ? req.skill_level : 'C';
+    if (!displayName) return toast('Request has no name', 'warning');
     const selectEl = document.getElementById(`link-player-${requestId}`);
     let playerId = selectEl?.value;
 
     if (!playerId) {
       if (!Cloud.isConnected()) {
         // Offline: create locally only
-        DB.addPlayer(displayName, skillLevel);
-        const db = DB.get();
-        const newPlayer = db.players.find(p => p.name === displayName);
-        if (!newPlayer) return toast('Failed to create player', 'danger');
-        playerId = newPlayer.id;
+        playerId = DB.addPlayer(displayName, skillLevel).id;
       } else {
         // Online: create in Supabase ONLY — real-time sync brings it to localStorage
         // Do NOT call DB.addPlayer here — that's what caused duplicates
@@ -1183,7 +1262,7 @@ const App = (() => {
           createdAt: Date.now(),
         };
         const created = await Cloud.addPlayer(tempPlayer);
-        if (!created) return toast('Failed to create player in cloud', 'danger');
+        if (!created) return toast('Failed to create player in cloud', 'error');
         playerId = created.id;
         toast(`${displayName} added as new player`, 'success');
       }
@@ -1195,7 +1274,7 @@ const App = (() => {
       toast(`${displayName} approved!`, 'success');
       render();
     } else {
-      toast('Approval failed — check connection', 'danger');
+      toast('Approval failed — check connection', 'error');
     }
   }
 
@@ -1212,14 +1291,21 @@ const App = (() => {
     const gameMode = document.getElementById('set-mode').value;
     const challengeFactor = parseFloat(document.getElementById('set-challenge').value);
     const shuttleCost = parseFloat(document.getElementById('set-shuttle-cost').value) || 0;
+    const maxPointsPerSet = parseInt(document.getElementById('set-max-points').value, 10);
+
+    if (!(courtCount >= 1 && courtCount <= 20)) return toast('Courts must be between 1 and 20', 'warning');
+    if (!(maxPointsPerSet >= 5 && maxPointsPerSet <= 30)) return toast('Points per game must be between 5 and 30', 'warning');
 
     const db = DB.get();
-    const oldCourtCount = db.settings.courtCount;
-    DB.updateSettings({ courtCount, gameMode, challengeFactor, shuttleCost });
-
-    if (courtCount !== oldCourtCount) {
-      DB.initCourts(courtCount);
+    if (courtCount !== db.settings.courtCount) {
+      // Keeps existing courts; refuses to drop a court that has a live match
+      const result = DB.initCourts(courtCount);
+      if (!result.ok) {
+        renderSettings(DB.get());
+        return toast(`Can't reduce courts: ${result.reason}`, 'warning');
+      }
     }
+    DB.updateSettings({ gameMode, challengeFactor, shuttleCost, maxPointsPerSet });
     toast('Settings saved', 'success');
     render();
   }
@@ -1244,13 +1330,11 @@ const App = (() => {
       const file = e.target.files[0];
       if (!file) return;
       const reader = new FileReader();
-      reader.onload = () => {
-        if (DB.importData(reader.result)) {
-          toast('Data imported successfully', 'success');
-          render();
-        } else {
-          toast('Invalid backup file', 'error');
-        }
+      reader.onload = async () => {
+        if (!DB.importData(reader.result)) return toast('Invalid backup file', 'error');
+        toast('Data imported successfully', 'success');
+        render();
+        await offerReplaceCloud('Replace the cloud data with this backup?');
       };
       reader.readAsText(file);
     };
@@ -1258,12 +1342,33 @@ const App = (() => {
   }
 
   function resetData() {
-    if (confirm('Reset ALL data? This cannot be undone.')) {
+    if (!confirm('Reset ALL data? This cannot be undone.')) return;
+    DB.localOnly(() => {
       DB.resetAll();
       DB.initCourts(DB.get().settings.courtCount);
-      toast('All data reset', 'info');
-      render();
+    });
+    toast('All data reset', 'info');
+    render();
+    offerReplaceCloud('Also delete all players, matches and payments from the cloud?');
+  }
+
+  function loadDemoData() {
+    if (!confirm('Replace ALL data on this device with demo players and matches?')) return;
+    if (!Seed.force()) return;
+    render();
+    offerReplaceCloud('Also replace the cloud data with the demo data? (Players\' phones will see it.)');
+  }
+
+  /** After a reset/import/demo load: optionally make the cloud match local exactly. */
+  async function offerReplaceCloud(question) {
+    if (typeof Cloud === 'undefined' || !Cloud.isConnected()) return;
+    if (!confirm(question)) {
+      toast('Cloud unchanged — this device will reload cloud data on its next sync', 'info');
+      return;
     }
+    toast('Updating cloud...', 'info');
+    const ok = await Cloud.pushAll(DB.get(), { prune: true });
+    toast(ok ? 'Cloud updated' : 'Cloud update failed — check console', ok ? 'success' : 'error');
   }
 
   function recordPayment() {
@@ -1287,7 +1392,6 @@ const App = (() => {
     const name = playerName(playerId, db);
     if (confirm(`Settle ${name}'s full balance of $${balance.toFixed(2)}?`)) {
       DB.clearPlayerBalance(playerId);
-      if (Cloud.isConnected()) Cloud.syncPlayerBalance(playerId, 0);
       toast(`${name}'s balance settled!`, 'success');
       render();
     }
@@ -1301,7 +1405,7 @@ const App = (() => {
     const ok = await Cloud.pushAll(DB.get());
     if (ok) {
       toast('All data pushed to cloud!', 'success');
-      updateSyncBadge(true);
+      updateSyncBadge();
     } else {
       toast('Push failed — check console', 'error');
     }
@@ -1322,7 +1426,32 @@ const App = (() => {
   }
 
   // ── Event Binding ────────────────────────────────────
+  // Buttons rendered from data carry data-action + data-id instead of inline JS,
+  // so names typed by players can never become code.
+  const ACTIONS = {
+    'score':            d => openScoreDialog(d.id),
+    'cancel-match':     d => cancelMatch(d.id),
+    'enqueue':          d => enqueuePlayer(d.id),
+    'dequeue':          d => dequeuePlayer(d.id),
+    'remove-player':    d => confirmRemovePlayer(d.id),
+    'move-up':          d => moveInQueue(d.id, -1),
+    'move-down':        d => moveInQueue(d.id, 1),
+    'settle':           d => settlePlayer(d.id),
+    'req-add-queue':    d => addPlayerToQueue(d.id),
+    'req-remove-queue': d => removeFromQueue(d.id),
+    'req-approve':      d => approveJoinRequest(d.id),
+    'req-reject':       d => rejectJoinRequest(d.id),
+    'mreq-approve':     d => approveMatchRequestSet(d.id),
+    'mreq-reject':      d => rejectMatchRequestSet(d.id),
+  };
+
   function bindEvents() {
+    document.addEventListener('click', e => {
+      const el = e.target.closest('[data-action]');
+      const handler = el && ACTIONS[el.dataset.action];
+      if (handler) handler(el.dataset);
+    });
+
     // Tab navigation
     document.querySelectorAll('.tab-btn').forEach(btn => {
       btn.addEventListener('click', () => switchTab(btn.dataset.tab));
@@ -1345,10 +1474,27 @@ const App = (() => {
     return p ? p.name : 'Unknown';
   }
 
+  /** 45s · 12m 05s · 2h 05m · 3d 4h */
   function formatDuration(ms) {
-    const mins = Math.floor(ms / 60000);
-    const secs = Math.floor((ms % 60000) / 1000);
-    return `${mins}m ${secs}s`;
+    const totalSecs = Math.max(0, Math.floor(ms / 1000));
+    const days = Math.floor(totalSecs / 86400);
+    const hours = Math.floor((totalSecs % 86400) / 3600);
+    const mins = Math.floor((totalSecs % 3600) / 60);
+    const secs = totalSecs % 60;
+    const pad = n => String(n).padStart(2, '0');
+    if (days > 0) return `${days}d ${hours}h`;
+    if (hours > 0) return `${hours}h ${pad(mins)}m`;
+    if (mins > 0) return `${mins}m ${pad(secs)}s`;
+    return `${secs}s`;
+  }
+
+  // A match running longer than this was probably never scored.
+  const STALE_MATCH_MS = 2 * 60 * 60 * 1000;
+
+  function timerHtml(startedAt) {
+    const stale = Date.now() - startedAt > STALE_MATCH_MS;
+    return `<div class="court-timer${stale ? ' stale' : ''}" data-started="${Number(startedAt)}"
+      ${stale ? 'title="Running a long time — enter the score or cancel the match"' : ''}>⏱ ${formatDuration(Date.now() - startedAt)}</div>`;
   }
 
   function capitalize(s) {
@@ -1356,9 +1502,7 @@ const App = (() => {
   }
 
   function esc(str) {
-    const div = document.createElement('div');
-    div.textContent = str;
-    return div.innerHTML;
+    return String(str ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
   }
 
   function toast(message, type = 'info') {
@@ -1381,6 +1525,7 @@ const App = (() => {
       const started = parseInt(el.dataset.started, 10);
       if (!isNaN(started)) {
         el.textContent = '⏱ ' + formatDuration(now - started);
+        el.classList.toggle('stale', now - started > STALE_MATCH_MS);
       }
     });
   }, 1000);
@@ -1394,14 +1539,15 @@ const App = (() => {
     init, render, switchTab,
     addPlayer, confirmRemovePlayer,
     enqueuePlayer, dequeuePlayer, enqueueAll, clearQueue, moveInQueue,
-    autoAssign, openScoreDialog, submitScore, closeScoreDialog,
+    autoAssign, openScoreDialog, submitScore, closeScoreDialog, cancelMatch,
     startManualMatch, clearManualMatch, renderDashboardManual,
     confirmManualMatch, closeAnalysisDialog,
     switchHistoryView,
     showQRCode, closeQRCode,
     refreshJoinRequests, approveJoinRequest, rejectJoinRequest, addPlayerToQueue, removeFromQueue,
-    refreshMatchRequests, approveMatchRequestSet, rejectMatchRequestSet,
-    saveSettings, exportData, importData, resetData,
+    refreshMatchRequests, approveMatchRequestSet, rejectMatchRequestSet, refreshAllRequests,
+    saveSettings, exportData, importData, resetData, loadDemoData,
+    signIn, signOut,
     pushToCloud, pullFromCloud,
     recordPayment, settlePlayer,
   };
@@ -1409,8 +1555,8 @@ const App = (() => {
 
 document.addEventListener('DOMContentLoaded', () => {
   App.init();
-  // Poll for join requests every 30s when cloud is available
+  // Fallback poll for join + set requests (realtime normally refreshes them sooner)
   setInterval(() => {
-    if (Cloud.isConnected()) App.refreshJoinRequests();
+    if (typeof Cloud !== 'undefined' && Cloud.isConnected()) App.refreshAllRequests();
   }, 30000);
 });

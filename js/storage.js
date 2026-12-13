@@ -1,6 +1,11 @@
 /**
  * Storage Layer - localStorage wrapper with structured data management
- * Acts as a lightweight database for the badminton queue app
+ * Acts as a lightweight database for the badminton queue app.
+ *
+ * Every mutation updates localStorage first, then sends the matching
+ * row-level write to Supabase (if connected). There is no "push everything"
+ * on save: that used to wipe and re-insert all tables, which raced with other
+ * devices and with realtime pulls.
  */
 const DB = (() => {
   const STORAGE_KEY = 'badminton_queue_db';
@@ -10,18 +15,17 @@ const DB = (() => {
       courtCount: 4,
       gameMode: 'doubles', // 'singles' or 'doubles'
       defaultRating: 1200,
-      challengeFactor: 0.15, // 0 = perfect balance, 1 = max challenge
-      maxPointsPerSet: 21,
-      setsToWin: 1,
-      shuttleCost: 5.00, // cost per shuttle (split among players in the match)
+      challengeFactor: 0.15, // 0 = strict team balance, higher = balance matters less vs. wait time & variety
+      maxPointsPerSet: 21,   // used to sanity-check entered scores
+      shuttleCost: 5.00,     // charged to each player per finished match
     },
     players: [],
     courts: [],
-    queue: [],       // player IDs in queue order
-    matches: [],     // match history
+    queue: [],       // { id, joinedAt, gamesPlayedToday } in queue order
+    matches: [],     // match history (newest first)
     activeMatches: [],
     payments: [],    // { id, playerId, matchId, amount, type: 'charge'|'payment', createdAt, note }
-    matchAnalyses: [], // { id, matchId, source, createdAt, courtId, teamA, teamB, teamAAvg, teamBAvg, ratingGap, quality, flags, teamAPlayers, teamBPlayers, courtName }
+    matchAnalyses: [], // local-only log of match analyses
   };
 
   function load() {
@@ -30,7 +34,11 @@ const DB = (() => {
       if (!raw) return structuredClone(DEFAULT_DATA);
       const data = JSON.parse(raw);
       // Merge with defaults for forward-compatibility
-      return { ...structuredClone(DEFAULT_DATA), ...data };
+      return {
+        ...structuredClone(DEFAULT_DATA),
+        ...data,
+        settings: { ...structuredClone(DEFAULT_DATA).settings, ...(data.settings || {}) },
+      };
     } catch {
       return structuredClone(DEFAULT_DATA);
     }
@@ -38,28 +46,36 @@ const DB = (() => {
 
   function save(data) {
     localStorage.setItem(STORAGE_KEY, JSON.stringify(data));
-    // Schedule cloud sync (debounced)
-    scheduleSync();
   }
 
-  let _syncTimer = null;
-  function scheduleSync() {
-    if (_syncTimer) clearTimeout(_syncTimer);
-    _syncTimer = setTimeout(() => {
-      if (typeof Cloud !== 'undefined' && Cloud.isConnected()) {
-        Cloud.pushAll(load()).then(ok => {
-          if (ok) console.log('[DB] Synced to cloud');
-        });
-      }
-    }, 500);
+  let _localOnly = false;
+
+  /** Run `fn` with cloud writes suspended (bulk local changes, e.g. seeding, followed by Cloud.pushAll). */
+  function localOnly(fn) {
+    _localOnly = true;
+    try { return fn(); } finally { _localOnly = false; }
   }
 
-  // Pull from cloud and merge into local (cloud wins)
+  /** Fire-and-forget cloud write; failures are reported through Cloud.onError. */
+  function cloud(fn) {
+    if (_localOnly || typeof Cloud === 'undefined' || !Cloud.isConnected()) return;
+    Promise.resolve().then(fn).catch(e => console.error('[DB] cloud write failed:', e));
+  }
+
+  // Pull from cloud and replace local (cloud wins)
   async function syncFromCloud() {
     if (typeof Cloud === 'undefined' || !Cloud.isConnected()) return false;
     const remote = await Cloud.pullAll();
     if (!remote) return false;
-    const local = load(); // preserve local-only data not stored in cloud
+    const local = load();
+    // A pull can land between our own row writes (e.g. match inserted, court not
+    // yet updated). Derive court status from active matches so a court with a
+    // live match is never shown as available.
+    for (const court of remote.courts) {
+      const live = remote.activeMatches.find(m => m.courtId === court.id);
+      court.status = live ? 'in-use' : 'available';
+      court.currentMatchId = live ? live.id : null;
+    }
     const merged = {
       ...structuredClone(DEFAULT_DATA),
       settings: { ...structuredClone(DEFAULT_DATA).settings, ...remote.settings },
@@ -68,10 +84,11 @@ const DB = (() => {
       queue: remote.queue,
       activeMatches: remote.activeMatches,
       matches: remote.matches,
-      payments: local.payments,       // payments have no cloud table — must not be wiped on sync
+      // null = the cloud has no payments table yet → keep local ledger
+      payments: remote.payments ?? local.payments,
       matchAnalyses: local.matchAnalyses || [], // analyses are local-only
     };
-    localStorage.setItem(STORAGE_KEY, JSON.stringify(merged));
+    save(merged);
     return true;
   }
 
@@ -79,6 +96,7 @@ const DB = (() => {
     return load();
   }
 
+  /** Local-only bulk update (used by seeding). Call Cloud.pushAll afterwards to sync. */
   function update(fn) {
     const data = load();
     fn(data);
@@ -95,33 +113,49 @@ const DB = (() => {
     'E+': 800,  'E': 700,  'F+': 600,  'F': 500, 'G': 400,
   };
 
-  function addPlayer(name, skillLevel) {
-    return update(db => {
-      const rating = LEVEL_RATINGS[skillLevel] ?? db.settings.defaultRating;
-
-      db.players.push({
-        id: crypto.randomUUID(),
-        name: name.trim(),
-        rating,
-        initialRating: rating,
-        skillLevel,
-        matchesPlayed: 0,
-        wins: 0,
-        losses: 0,
-        totalPointsScored: 0,
-        totalPointsLost: 0,
-        streak: 0, // positive = win streak, negative = loss streak
-        createdAt: Date.now(),
-        lastMatchAt: null,
-      });
-    });
+  function newPlayer(name, skillLevel, defaultRating = 1200) {
+    const rating = LEVEL_RATINGS[skillLevel] ?? defaultRating;
+    return {
+      id: crypto.randomUUID(),
+      name: name.trim(),
+      rating,
+      initialRating: rating,
+      skillLevel,
+      matchesPlayed: 0,
+      wins: 0,
+      losses: 0,
+      totalPointsScored: 0,
+      totalPointsLost: 0,
+      streak: 0, // positive = win streak, negative = loss streak
+      createdAt: Date.now(),
+      lastMatchAt: null,
+    };
   }
 
-  function removePlayer(playerId) {
-    return update(db => {
-      db.players = db.players.filter(p => p.id !== playerId);
-      db.queue = db.queue.filter(q => q.id !== playerId);
+  /** @returns the new player object */
+  function addPlayer(name, skillLevel) {
+    let player;
+    update(db => {
+      player = newPlayer(name, skillLevel, db.settings.defaultRating);
+      db.players.push(player);
     });
+    cloud(() => Cloud.addPlayer(player));
+    return player;
+  }
+
+  function isPlaying(db, playerId) {
+    return db.activeMatches.some(m => m.teamA.includes(playerId) || m.teamB.includes(playerId));
+  }
+
+  /** @returns {boolean} false if the player is in an active match (not removed) */
+  function removePlayer(playerId) {
+    const db = load();
+    if (isPlaying(db, playerId)) return false;
+    db.players = db.players.filter(p => p.id !== playerId);
+    db.queue = db.queue.filter(q => q.id !== playerId);
+    save(db);
+    cloud(() => Cloud.removePlayer(playerId)); // queue row cascades
+    return true;
   }
 
   function getPlayer(playerId) {
@@ -129,49 +163,96 @@ const DB = (() => {
   }
 
   function updatePlayer(playerId, changes) {
-    return update(db => {
-      const idx = db.players.findIndex(p => p.id === playerId);
-      if (idx !== -1) Object.assign(db.players[idx], changes);
+    const db = update(d => {
+      const idx = d.players.findIndex(p => p.id === playerId);
+      if (idx !== -1) Object.assign(d.players[idx], changes);
     });
+    cloud(() => Cloud.updatePlayer(playerId, changes));
+    return db;
+  }
+
+  // ── Games played today ───────────────────────────────
+  function startOfToday() {
+    const d = new Date();
+    d.setHours(0, 0, 0, 0);
+    return d.getTime();
+  }
+
+  /** Finished matches today that include the player (derived from history, so it never resets mid-session). */
+  function gamesToday(db, playerId) {
+    const since = startOfToday();
+    let n = 0;
+    for (const m of db.matches) {
+      if ((m.endedAt || 0) < since) continue;
+      if (m.teamA.includes(playerId) || m.teamB.includes(playerId)) n++;
+    }
+    return n;
   }
 
   // ── Queue ────────────────────────────────────────────
   function enqueue(playerId) {
-    return update(db => {
-      if (!db.queue.some(q => q.id === playerId)) {
-        db.queue.push({ id: playerId, joinedAt: Date.now(), gamesPlayedToday: 0 });
+    return enqueueMany([playerId])[0] || null;
+  }
+
+  /** Add players to the back of the queue in order (skips anyone already queued). */
+  function enqueueMany(playerIds) {
+    const added = [];
+    update(db => {
+      for (const id of playerIds) {
+        if (db.queue.some(q => q.id === id)) continue;
+        const entry = { id, joinedAt: Date.now(), gamesPlayedToday: gamesToday(db, id) };
+        db.queue.push(entry);
+        added.push(entry);
       }
     });
+    if (added.length) cloud(() => Cloud.enqueue(added));
+    return added;
   }
 
   function dequeue(playerId) {
-    return update(db => {
-      db.queue = db.queue.filter(q => q.id !== playerId);
-    });
+    update(db => { db.queue = db.queue.filter(q => q.id !== playerId); });
+    cloud(() => Cloud.dequeue(playerId));
   }
 
   function clearQueue() {
-    return update(db => { db.queue = []; });
+    update(db => { db.queue = []; });
+    cloud(() => Cloud.clearQueue());
   }
 
   function reorderQueue(newOrder) {
-    return update(db => { db.queue = newOrder; });
+    update(db => { db.queue = newOrder; });
+    cloud(() => Cloud.setQueue(newOrder));
   }
 
   // ── Courts ───────────────────────────────────────────
+  /**
+   * Resize the court list, keeping existing courts (and their live matches).
+   * @returns {{ok: boolean, reason?: string}}
+   */
   function initCourts(count) {
-    return update(db => {
-      db.settings.courtCount = count;
-      db.courts = [];
-      for (let i = 0; i < count; i++) {
-        db.courts.push({
-          id: `court-${i + 1}`,
-          name: `Court ${i + 1}`,
-          status: 'available', // 'available' | 'in-use'
-          currentMatchId: null,
-        });
-      }
+    const db = load();
+    const dropped = db.courts.slice(count).filter(c => c.status === 'in-use');
+    if (dropped.length) {
+      return { ok: false, reason: `${dropped.map(c => c.name).join(', ')} still has a match in progress` };
+    }
+    db.settings.courtCount = count;
+    const courts = [];
+    for (let i = 0; i < count; i++) {
+      const id = `court-${i + 1}`;
+      courts.push(db.courts.find(c => c.id === id) || {
+        id,
+        name: `Court ${i + 1}`,
+        status: 'available', // 'available' | 'in-use'
+        currentMatchId: null,
+      });
+    }
+    db.courts = courts;
+    save(db);
+    cloud(async () => {
+      await Cloud.setCourts(courts);
+      await Cloud.updateSettings({ courtCount: count });
     });
+    return { ok: true };
   }
 
   function getAvailableCourts() {
@@ -180,90 +261,131 @@ const DB = (() => {
 
   // ── Matches ──────────────────────────────────────────
   function createMatch(courtId, teamA, teamB) {
-    let match = null;
-    update(db => {
-      match = {
-        id: crypto.randomUUID(),
-        courtId,
-        teamA, // array of player IDs
-        teamB, // array of player IDs
-        scoreA: 0,
-        scoreB: 0,
-        startedAt: Date.now(),
-        endedAt: null,
-        winner: null, // 'A' or 'B'
-      };
-      db.activeMatches.push(match);
-      const court = db.courts.find(c => c.id === courtId);
-      if (court) {
-        court.status = 'in-use';
-        court.currentMatchId = match.id;
-      }
-      // Remove matched players from queue
-      const allPlayers = [...teamA, ...teamB];
-      db.queue = db.queue.filter(q => !allPlayers.includes(q.id));
+    const db = load();
+    const court = db.courts.find(c => c.id === courtId);
+    if (!court || court.status !== 'available') return null;
+    const match = {
+      id: crypto.randomUUID(),
+      courtId,
+      teamA, // array of player IDs
+      teamB, // array of player IDs
+      scoreA: 0,
+      scoreB: 0,
+      startedAt: Date.now(),
+      endedAt: null,
+      winner: null, // 'A' or 'B'
+    };
+    db.activeMatches.push(match);
+    court.status = 'in-use';
+    court.currentMatchId = match.id;
+    const allPlayers = [...teamA, ...teamB];
+    db.queue = db.queue.filter(q => !allPlayers.includes(q.id));
+    save(db);
+
+    cloud(async () => {
+      if (!(await Cloud.createMatch(match))) return;
+      await Cloud.updateCourt(courtId, { status: 'in-use', currentMatchId: match.id });
+      await Cloud.dequeue(allPlayers);
     });
     return match;
   }
 
+  /** @returns the finished match, or null if not found */
   function finishMatch(matchId, scoreA, scoreB) {
-    return update(db => {
-      const idx = db.activeMatches.findIndex(m => m.id === matchId);
-      if (idx === -1) return;
+    const db = load();
+    const idx = db.activeMatches.findIndex(m => m.id === matchId);
+    if (idx === -1) return null;
 
-      const match = db.activeMatches[idx];
-      match.scoreA = scoreA;
-      match.scoreB = scoreB;
-      match.endedAt = Date.now();
-      match.winner = scoreA > scoreB ? 'A' : 'B';
+    const match = db.activeMatches[idx];
+    const now = Date.now();
+    match.scoreA = scoreA;
+    match.scoreB = scoreB;
+    match.endedAt = now;
+    match.winner = scoreA > scoreB ? 'A' : 'B';
 
-      // Update player stats & ratings
-      const winners = match.winner === 'A' ? match.teamA : match.teamB;
-      const losers = match.winner === 'A' ? match.teamB : match.teamA;
-      const winScore = Math.max(scoreA, scoreB);
-      const loseScore = Math.min(scoreA, scoreB);
+    const winners = match.winner === 'A' ? match.teamA : match.teamB;
+    const losers = match.winner === 'A' ? match.teamB : match.teamA;
+    const winScore = Math.max(scoreA, scoreB);
+    const loseScore = Math.min(scoreA, scoreB);
+    const ratingChange = eloChange(
+      avg(winners.map(id => db.players.find(p => p.id === id)?.rating || 1200)),
+      avg(losers.map(id => db.players.find(p => p.id === id)?.rating || 1200)),
+    );
 
-      // ELO calculation
-      const avgWinnerRating = avg(winners.map(id => db.players.find(p => p.id === id)?.rating || 1200));
-      const avgLoserRating = avg(losers.map(id => db.players.find(p => p.id === id)?.rating || 1200));
-      const expectedWin = 1 / (1 + Math.pow(10, (avgLoserRating - avgWinnerRating) / 400));
-      const kFactor = 32;
-      const ratingChange = Math.round(kFactor * (1 - expectedWin));
+    const changed = [];
+    for (const pid of winners) {
+      const p = db.players.find(pl => pl.id === pid);
+      if (!p) continue;
+      p.matchesPlayed++;
+      p.wins++;
+      p.totalPointsScored += winScore;
+      p.totalPointsLost += loseScore;
+      p.rating += ratingChange;
+      p.streak = p.streak >= 0 ? p.streak + 1 : 1;
+      p.lastMatchAt = now;
+      changed.push(p);
+    }
+    for (const pid of losers) {
+      const p = db.players.find(pl => pl.id === pid);
+      if (!p) continue;
+      p.matchesPlayed++;
+      p.losses++;
+      p.totalPointsScored += loseScore;
+      p.totalPointsLost += winScore;
+      p.rating -= ratingChange;
+      p.streak = p.streak <= 0 ? p.streak - 1 : -1;
+      p.lastMatchAt = now;
+      changed.push(p);
+    }
 
-      for (const pid of winners) {
-        const p = db.players.find(pl => pl.id === pid);
-        if (!p) continue;
-        p.matchesPlayed++;
-        p.wins++;
-        p.totalPointsScored += winScore;
-        p.totalPointsLost += loseScore;
-        p.rating += ratingChange;
-        p.streak = p.streak >= 0 ? p.streak + 1 : 1;
-        p.lastMatchAt = Date.now();
-      }
-      for (const pid of losers) {
-        const p = db.players.find(pl => pl.id === pid);
-        if (!p) continue;
-        p.matchesPlayed++;
-        p.losses++;
-        p.totalPointsScored += loseScore;
-        p.totalPointsLost += winScore;
-        p.rating -= ratingChange;
-        p.streak = p.streak <= 0 ? p.streak - 1 : -1;
-        p.lastMatchAt = Date.now();
-      }
+    db.matches.unshift(match);
+    db.activeMatches.splice(idx, 1);
 
-      // Move to history
-      db.matches.unshift(match);
-      db.activeMatches.splice(idx, 1);
+    const court = db.courts.find(c => c.id === match.courtId);
+    if (court) {
+      court.status = 'available';
+      court.currentMatchId = null;
+    }
+    save(db);
 
-      // Free court
-      const court = db.courts.find(c => c.id === match.courtId);
-      if (court) {
-        court.status = 'available';
-        court.currentMatchId = null;
-      }
+    cloud(async () => {
+      if (!(await Cloud.finishMatch(matchId, scoreA, scoreB, match.winner, now))) return;
+      await Cloud.upsertPlayerBatch(changed);
+      if (court) await Cloud.updateCourt(court.id, { status: 'available', currentMatchId: null });
+      await Promise.all(changed.map(p => Cloud.saveRatingSnapshot(p.id, p.rating, matchId)));
     });
+    return match;
+  }
+
+  /**
+   * End an active match without a result: frees the court, records nothing
+   * (no history, ratings or fees) and puts the players back in the queue.
+   * @returns {boolean} false if the match isn't active
+   */
+  function cancelMatch(matchId) {
+    const db = load();
+    const match = db.activeMatches.find(m => m.id === matchId);
+    if (!match) return false;
+    db.activeMatches = db.activeMatches.filter(m => m.id !== matchId);
+    const court = db.courts.find(c => c.id === match.courtId);
+    if (court && court.currentMatchId === matchId) {
+      court.status = 'available';
+      court.currentMatchId = null;
+    }
+    save(db);
+
+    cloud(async () => {
+      if (!(await Cloud.deleteMatch(matchId))) return;
+      if (court) await Cloud.updateCourt(court.id, { status: 'available', currentMatchId: null });
+    });
+    enqueueMany([...match.teamA, ...match.teamB]);
+    return true;
+  }
+
+  /** Points the winners gain (and the losers lose), standard ELO with K = 32. */
+  function eloChange(avgWinnerRating, avgLoserRating, kFactor = 32) {
+    const expectedWin = 1 / (1 + Math.pow(10, (avgLoserRating - avgWinnerRating) / 400));
+    return Math.round(kFactor * (1 - expectedWin));
   }
 
   // ── Export / Import ──────────────────────────────────
@@ -271,63 +393,77 @@ const DB = (() => {
     return JSON.stringify(load(), null, 2);
   }
 
+  /** Local only — the caller decides whether to push the imported data to the cloud. */
   function importData(jsonStr) {
     try {
       const data = JSON.parse(jsonStr);
-      save({ ...structuredClone(DEFAULT_DATA), ...data });
+      if (!data || typeof data !== 'object' || !Array.isArray(data.players)) return false;
+      for (const key of ['courts', 'queue', 'matches', 'activeMatches', 'payments']) {
+        if (key in data && !Array.isArray(data[key])) return false;
+      }
+      save({
+        ...structuredClone(DEFAULT_DATA),
+        ...data,
+        settings: { ...structuredClone(DEFAULT_DATA).settings, ...(data.settings || {}) },
+      });
       return true;
     } catch {
       return false;
     }
   }
 
+  /** Local only — the caller decides whether to push the reset to the cloud. */
   function resetAll() {
     save(structuredClone(DEFAULT_DATA));
   }
 
   // ── Settings ─────────────────────────────────────────
   function updateSettings(changes) {
-    return update(db => {
-      Object.assign(db.settings, changes);
-    });
+    const db = update(d => { Object.assign(d.settings, changes); });
+    cloud(() => Cloud.updateSettings(changes));
+    return db;
   }
 
   // helpers
   function avg(arr) { return arr.length ? arr.reduce((a, b) => a + b, 0) / arr.length : 0; }
 
   // ── Payments ─────────────────────────────────────────
-  function chargeMatch(matchId) {
-    return update(db => {
-      const match = db.matches.find(m => m.id === matchId) || db.activeMatches.find(m => m.id === matchId);
-      if (!match) return;
-      const allPlayers = [...match.teamA, ...match.teamB];
-      const cost = db.settings.shuttleCost;
-      for (const pid of allPlayers) {
-        db.payments.push({
-          id: crypto.randomUUID(),
-          playerId: pid,
-          matchId: match.id,
-          amount: cost,
-          type: 'charge',
-          createdAt: Date.now(),
-          note: 'Shuttle fee',
-        });
-      }
+  function addPaymentEntries(entries) {
+    const db = update(d => { d.payments.push(...entries); });
+    const playerIds = [...new Set(entries.map(e => e.playerId))];
+    cloud(async () => {
+      if (!(await Cloud.addPayments(entries))) return;
+      await Promise.all(playerIds.map(pid => Cloud.syncPlayerBalance(pid, getPlayerBalance(pid, db))));
     });
   }
 
+  function chargeMatch(matchId) {
+    const db = load();
+    const match = db.matches.find(m => m.id === matchId) || db.activeMatches.find(m => m.id === matchId);
+    if (!match) return;
+    const cost = Number(db.settings.shuttleCost) || 0;
+    if (cost <= 0) return;
+    addPaymentEntries([...match.teamA, ...match.teamB].map(pid => ({
+      id: crypto.randomUUID(),
+      playerId: pid,
+      matchId: match.id,
+      amount: cost,
+      type: 'charge',
+      createdAt: Date.now(),
+      note: 'Shuttle fee',
+    })));
+  }
+
   function recordPayment(playerId, amount, note) {
-    return update(db => {
-      db.payments.push({
-        id: crypto.randomUUID(),
-        playerId,
-        matchId: null,
-        amount,
-        type: 'payment',
-        createdAt: Date.now(),
-        note: note || 'Payment received',
-      });
-    });
+    addPaymentEntries([{
+      id: crypto.randomUUID(),
+      playerId,
+      matchId: null,
+      amount,
+      type: 'payment',
+      createdAt: Date.now(),
+      note: note || 'Payment received',
+    }]);
   }
 
   function getPlayerBalance(playerId, db) {
@@ -344,31 +480,30 @@ const DB = (() => {
     return update(db => {
       if (!db.matchAnalyses) db.matchAnalyses = [];
       db.matchAnalyses.unshift(entry); // newest first
+      db.matchAnalyses.length = Math.min(db.matchAnalyses.length, 500);
     });
   }
 
   function clearPlayerBalance(playerId) {
-    return update(db => {
-      const balance = getPlayerBalance(playerId, db);
-      if (balance <= 0) return;
-      db.payments.push({
-        id: crypto.randomUUID(),
-        playerId,
-        matchId: null,
-        amount: balance,
-        type: 'payment',
-        createdAt: Date.now(),
-        note: 'Settled full balance',
-      });
-    });
+    const balance = getPlayerBalance(playerId, load());
+    if (balance <= 0) return;
+    addPaymentEntries([{
+      id: crypto.randomUUID(),
+      playerId,
+      matchId: null,
+      amount: balance,
+      type: 'payment',
+      createdAt: Date.now(),
+      note: 'Settled full balance',
+    }]);
   }
 
   return {
-    get, update, save,
-    addPlayer, removePlayer, getPlayer, updatePlayer,
-    enqueue, dequeue, clearQueue, reorderQueue,
+    get, update, save, localOnly,
+    addPlayer, removePlayer, getPlayer, updatePlayer, isPlaying,
+    enqueue, enqueueMany, dequeue, clearQueue, reorderQueue, gamesToday,
     initCourts, getAvailableCourts,
-    createMatch, finishMatch,
+    createMatch, finishMatch, cancelMatch, eloChange,
     exportData, importData, resetAll,
     updateSettings, syncFromCloud,
     chargeMatch, recordPayment, getPlayerBalance, clearPlayerBalance,

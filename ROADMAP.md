@@ -1,18 +1,33 @@
 # Badminton Queue Manager — Improvement Roadmap
 
-## Current Features (v1.0)
-- Player registration with skill levels (Beginner → Expert)
-- ELO-based dynamic rating system
-- Smart matchmaking: balanced games with controlled challenge factor
-- Multiple court management
-- Singles & Doubles modes
-- Match history with score tracking
-- Win/loss stats, streaks, win rate
-- Queue management with manual reordering
-- Auto-assign matches to available courts
-- Auto re-queue after match finishes
-- localStorage persistence with JSON export/import
-- Dark-themed responsive UI
+## Current Features
+
+**Queue manager app** (`/`)
+- Player registration with skill levels (A+ → G) and ELO ratings
+- Smart matchmaking (balance, wait time, variety, streaks; adjustable challenge factor)
+- Manual match builder with match-quality analysis and fairness log
+- Multiple courts, singles & doubles, live court timers
+- Score entry with badminton score sanity checks, auto re-queue and auto-assign
+- Match history, win/loss stats, streaks
+- Shuttle fees: per-match charges, payments, balances
+- Supabase cloud sync (row-level writes + realtime), queue-master sign-in
+- JSON export/import, demo data
+
+**Player app** (`/player/`, installable PWA)
+- Register from a phone (QR code); queue master approves
+- Request to join / leave the queue
+- "Request a set": invite 3 players, all accept, queue master approves
+- "Prefer not to play with" list (flagged by the fairness checker)
+- Personal stats, rating history, match history, shuttle balance
+
+**Database**: `supabase/001_schema.sql` (tables) + `supabase/002_security.sql` (access rules)
+
+**Tests**: `npm test` (matchmaker, fairness checker, storage)
+
+### Next up
+- Supabase anonymous sign-ins for the player app, so each phone has a real identity
+  (today a device ID could be spoofed to act for another player)
+- Show the same currency in both apps ($ in the queue manager, ₱ in the player app)
 
 ---
 
@@ -42,15 +57,8 @@
 
 ## Phase 3 — Medium-term Enhancements
 
-### 🌐 Backend + Real-time Sync
-- Add a lightweight backend (Node.js + SQLite or Supabase)
-- Real-time updates via WebSockets so multiple devices see live court status
-- QR code check-in: players scan a QR to join the queue from their phone
-
-### 📱 PWA (Progressive Web App)
-- Add service worker for offline capability
-- Install as a home screen app on phones
-- Push notifications: "Your match is ready on Court 3!"
+### 📱 PWA push notifications
+- "Your match is ready on Court 3!"
 
 ### 🏆 Tournament Mode
 - Round-robin or single-elimination bracket generator
@@ -99,7 +107,7 @@
 |------|-------------|
 | **Database** | Migrate from localStorage to IndexedDB for larger data, then optionally to Supabase/Firebase for cloud sync |
 | **State Management** | Move to a reactive pattern (signals/observables) for smoother UI updates |
-| **Testing** | Add unit tests for the matchmaker algorithm |
+| **Testing** | Extend unit tests to the cloud layer and UI flows |
 | **Accessibility** | ARIA labels, keyboard navigation, screen reader support |
 | **i18n** | Multi-language support for different badminton communities |
 | **Performance** | Virtual scrolling for large player lists, Web Workers for matchmaking computation |

@@ -268,7 +268,11 @@
         <input type="number" id="set-shuttle-cost" min="0" step="0.50" value="5.00">
       </div>
       <div class="settings-row">
-        <label>Challenge Factor</label>
+        <label>Points per Game</label>
+        <input type="number" id="set-max-points" min="5" max="30" value="21">
+      </div>
+      <div class="settings-row">
+        <label title="0% = always pick the most even teams. Higher = wait time and variety count more than perfect balance.">Challenge Factor</label>
         <div class="challenge-display">
           <input type="range" id="set-challenge" min="0" max="0.5" step="0.05" value="0.15">
           <span id="challenge-val">15%</span>
@@ -280,9 +284,26 @@
     </div>
 
     <div class="settings-section">
+      <h4>🔐 Queue Master Sign-in</h4>
+      <p style="color:var(--text-muted);font-size:.85rem;margin-bottom:12px">
+        Changes are saved to the cloud only when a queue master is signed in. Players' phones can view data and send requests.
+      </p>
+      <div id="auth-status" style="font-size:.85rem;margin-bottom:10px">Not signed in</div>
+      <form id="auth-signed-out" class="flex-gap" onsubmit="event.preventDefault(); App.signIn()">
+        <input type="email" id="auth-email" placeholder="Email" autocomplete="username">
+        <input type="password" id="auth-password" placeholder="Password" autocomplete="current-password">
+        <button type="submit" class="btn btn-primary btn-sm">Sign in</button>
+      </form>
+      <div id="auth-signed-in" class="flex-gap" style="display:none">
+        <button class="btn btn-outline btn-sm" onclick="App.signOut()">Sign out</button>
+      </div>
+    </div>
+
+    <div class="settings-section">
       <h4>☁️ Cloud Sync (Supabase)</h4>
       <p style="color:var(--text-muted);font-size:.85rem;margin-bottom:12px">
-        Real-time sync across devices. Data is stored in Supabase and syncs automatically.
+        Real-time sync across devices. Each change is saved to Supabase as it happens.
+        "Push to Cloud" re-sends everything on this device (it never deletes cloud data).
       </p>
       <div class="flex-gap">
         <button class="btn btn-primary btn-sm" onclick="App.pushToCloud()">⬆️ Push to Cloud</button>
@@ -298,7 +319,7 @@
         <button class="btn btn-danger btn-sm" onclick="App.resetData()">🗑 Reset All Data</button>
       </div>
       <div class="flex-gap mt-16">
-        <button class="btn btn-warning btn-sm" onclick="if(Seed.force()){App.render();}">🌱 Load Demo Data</button>
+        <button class="btn btn-warning btn-sm" onclick="App.loadDemoData()">🌱 Load Demo Data</button>
       </div>
     </div>
   </section>

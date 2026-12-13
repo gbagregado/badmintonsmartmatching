@@ -173,7 +173,12 @@ const FairnessEngine = (() => {
     if (!items.length) return compact
       ? `<span class="fairness-ok">✅ Looks fair</span>`
       : `<div class="fairness-ok">✅ All checks passed</div>`;
-    return items.map(it => `<div class="fairness-flag ${it.level}">${it.icon} <strong>${it.label}:</strong> ${it.msg}</div>`).join('');
+    return items.map(it => `<div class="fairness-flag ${it.level}">${it.icon} <strong>${it.label}:</strong> ${escapeHtml(it.msg)}</div>`).join('');
+  }
+
+  // Messages contain player names, which players type themselves.
+  function escapeHtml(s) {
+    return String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
   }
 
   return { analyze, renderFlags };

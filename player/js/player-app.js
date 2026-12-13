@@ -15,6 +15,7 @@ const PlayerApp = (() => {
   let allPlayers  = [];
   let queueRows   = [];
   let activeMatches = [];
+  let recentFinished = []; // last finished matches, for the set-request fairness check
   let myMatches   = [];
   let ratingHistory = [];
   let pendingReqId = null; // join_request.id while waiting for approval
@@ -29,7 +30,14 @@ const PlayerApp = (() => {
 
   // ── Helpers ───────────────────────────────────────────────
   function esc(s) {
-    return String(s ?? '').replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;');
+    return String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+  }
+
+  // IDs placed inside inline onclick="...('id')" handlers must be plain UUIDs:
+  // HTML-escaping does not protect a JS string inside an attribute.
+  const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+  function uid(id) {
+    return UUID_RE.test(String(id)) ? String(id) : '';
   }
 
   function fmtDuration(ms) {
@@ -135,6 +143,7 @@ const PlayerApp = (() => {
       PlayerCloud.getAllPlayers().then(d => { allPlayers = d; }),
       PlayerCloud.getQueue().then(d => { queueRows = d; }),
       PlayerCloud.getActiveMatches().then(d => { activeMatches = d; }),
+      PlayerCloud.getRecentFinishedMatches(20).then(d => { recentFinished = d; }),
     ];
     if (linkedId) {
       jobs.push(PlayerCloud.getPlayer(linkedId).then(d => { playerData = d; }));
@@ -165,6 +174,7 @@ const PlayerApp = (() => {
     });
     matchSub = PlayerCloud.subscribeMatches(() => {
       PlayerCloud.getActiveMatches().then(d => { activeMatches = d; renderQueueTab(); });
+      PlayerCloud.getRecentFinishedMatches(20).then(d => { recentFinished = d; });
     });
     // Invite & match request subscriptions
     if (linkedId) {
@@ -430,8 +440,8 @@ const PlayerApp = (() => {
         <div class="invite-banner-title">🎯 Set Request from <strong>${esc(requester?.name || '?')}</strong></div>
         <div class="invite-banner-teams">${esc(tA)} <span style="opacity:.6">vs</span> ${esc(tB)}</div>
         <div class="invite-banner-actions">
-          <button class="btn-invite-accept" onclick="PlayerApp.respondToInvite('${inv.id}', true)">✓ Accept</button>
-          <button class="btn-invite-decline" onclick="PlayerApp.respondToInvite('${inv.id}', false)">✕ Decline</button>
+          <button class="btn-invite-accept" onclick="PlayerApp.respondToInvite('${uid(inv.id)}', true)">✓ Accept</button>
+          <button class="btn-invite-decline" onclick="PlayerApp.respondToInvite('${uid(inv.id)}', false)">✕ Decline</button>
         </div>
       </div>`;
     }).join('');
@@ -553,7 +563,7 @@ const PlayerApp = (() => {
                   (role === 'opp2' && _setReq.opp2 === p.id);
       const disabled = chosen.includes(p.id) && !sel;
       return `<div class="set-player-item ${sel ? 'selected' : ''} ${disabled ? 'disabled' : ''}"
-        onclick="PlayerApp._setPickPlayer('${p.id}','${role}')">
+        onclick="PlayerApp._setPickPlayer('${uid(p.id)}','${role}')">
         <span class="set-player-avatar">${esc(p.name.charAt(0).toUpperCase())}</span>
         <span class="set-player-name">${esc(p.name)}</span>
         <span class="set-player-level">${esc(p.skill_level || '?')}</span>
@@ -597,9 +607,9 @@ const PlayerApp = (() => {
       try {
         flags = FairnessEngine.analyze({
           teamA, teamB, allPlayers,
-          recentMatches: activeMatches,
+          recentMatches: recentFinished, // finished games — the rest check ignores active ones
           queue: queueRows,
-          exclusions: {},
+          exclusions: { [linkedId]: myExclusions },
         });
       } catch(e) {}
       const flagsHtml = flags ? FairnessEngine.renderFlags(flags) : '';
@@ -666,7 +676,8 @@ const PlayerApp = (() => {
 
   // ── Invite response ───────────────────────────────────────
   async function respondToInvite(inviteId, accept) {
-    const { error } = await PlayerCloud.respondToInvite(inviteId, accept);
+    if (!inviteId) return;
+    const { error } = await PlayerCloud.respondToInvite(inviteId, accept, deviceId);
     if (error) { toast('Error: ' + (error.message || 'Try again')); return; }
     pendingInvites = pendingInvites.filter(i => i.id !== inviteId);
     toast(accept ? '✅ Accepted! Waiting for queue master.' : '✕ Declined.');
@@ -675,7 +686,8 @@ const PlayerApp = (() => {
 
   async function cancelMyMatchRequest() {
     if (!myMatchRequest) return;
-    await PlayerCloud.cancelMatchRequest(myMatchRequest.id);
+    const { error } = await PlayerCloud.cancelMatchRequest(myMatchRequest.id, deviceId);
+    if (error) { toast('Could not cancel: ' + (error.message || 'try again')); return; }
     myMatchRequest = null;
     matchReqSub?.unsubscribe?.();
     toast('Set request cancelled.');
@@ -983,7 +995,7 @@ const PlayerApp = (() => {
                 return `<div class="exclusion-row">
                   <span>${esc(p?.name || eid)}</span>
                   <span class="exclusion-level">${esc(p?.skill_level || '')}</span>
-                  <button class="btn-exclusion-remove" onclick="PlayerApp.removeExclusion('${eid}')">✕</button>
+                  <button class="btn-exclusion-remove" onclick="PlayerApp.removeExclusion('${uid(eid)}')">✕</button>
                 </div>`;
               }).join('')}
           <div class="exclusion-add-row">
@@ -991,7 +1003,7 @@ const PlayerApp = (() => {
               <option value="">— Select player —</option>
               ${allPlayers
                 .filter(p => p.id !== linkedId && !myExclusions.includes(p.id))
-                .map(p => `<option value="${p.id}">${esc(p.name)} (${esc(p.skill_level)})</option>`)
+                .map(p => `<option value="${esc(p.id)}">${esc(p.name)} (${esc(p.skill_level)})</option>`)
                 .join('')}
             </select>
             <button class="btn-excl-add" onclick="PlayerApp.addExclusion()">+ Add</button>

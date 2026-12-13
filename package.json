@@ -1,0 +1,8 @@
+{
+  "name": "badmintonsmartmatching",
+  "private": true,
+  "description": "Badminton queue manager + player PWA (static site, Supabase backend)",
+  "scripts": {
+    "test": "node --test tests/"
+  }
+}

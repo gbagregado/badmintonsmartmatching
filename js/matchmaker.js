@@ -6,7 +6,8 @@
  *  1. Prioritize players by a fairness score: wait time + games played today
  *  2. For doubles: pair a high-level with a low-level vs similar combo (balanced teams)
  *  3. Limit max level gap within a match (configurable) so games stay enjoyable
- *  4. Score pairings by: team balance (40%), wait fairness (35%), variety (15%), streak (10%)
+ *  4. Score pairings by: team balance (40% × (1 − challengeFactor)), wait fairness (35%),
+ *     variety (15%), streak (10%)
  */
 const Matchmaker = (() => {
 
@@ -127,8 +128,12 @@ const Matchmaker = (() => {
     }));
     const streakBalance = Math.abs(streakA - streakB) * 10;
 
-    // Weighted total (lower = better)
-    return (skillScore * 0.40) + (waitScore * 0.35) + (repeatPenalty * 0.15) + (streakBalance * 0.10);
+    // Weighted total (lower = better).
+    // Challenge factor (settings, 0–0.5) relaxes the team-balance weight so
+    // wait time and variety win more often over perfectly even teams.
+    const cf = Math.min(Math.max(Number(db.settings?.challengeFactor) || 0, 0), 1);
+    const skillWeight = 0.40 * (1 - cf);
+    return (skillScore * skillWeight) + (waitScore * 0.35) + (repeatPenalty * 0.15) + (streakBalance * 0.10);
   }
 
   function getPlayerRating(id, db) {
@@ -238,5 +243,5 @@ const Matchmaker = (() => {
     return proposals.length;
   }
 
-  return { findMatches, autoAssign, scorePairing, generatePairings };
+  return { findMatches, autoAssign, scorePairing, generatePairings, splitIntoTeams };
 })();

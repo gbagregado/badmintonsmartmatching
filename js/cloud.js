@@ -1,7 +1,13 @@
 /**
  * Supabase Cloud Layer
  * Wraps Supabase client for all CRUD + real-time subscriptions.
- * Falls back gracefully to localStorage if Supabase is unreachable.
+ *
+ * Writes are row-level (insert / update / upsert / delete of the rows that
+ * changed). Nothing here deletes a whole table except an explicit, confirmed
+ * reset (pushAll with { prune: true }).
+ *
+ * Writes require a signed-in queue master once supabase/migrations/002_security.sql
+ * has been applied; reads stay public so the player app keeps working.
  */
 const Cloud = (() => {
   const SUPABASE_URL = 'https://uwlmcpcfgoiivzgvnhpa.supabase.co';
@@ -9,23 +15,38 @@ const Cloud = (() => {
 
   let supabase = null;
   let connected = false;
+  let currentUser = null;
   let _onChangeCallback = null;
+  let _onRequestsCallback = null;
+  let _onErrorCallback = null;
+  let _onAuthCallback = null;
+  let _channel = null;
 
-  function init() {
+  async function init() {
     try {
       if (typeof window.supabase !== 'undefined' && window.supabase.createClient) {
-        supabase = window.supabase.createClient(SUPABASE_URL, SUPABASE_KEY);
-        // Test connection
-        testConnection();
-      } else {
-        console.warn('[Cloud] Supabase client not loaded, using localStorage only');
+        supabase = window.supabase.createClient(SUPABASE_URL, SUPABASE_KEY, {
+          // Own storage key so the QM session is never picked up by the player app
+          // (both apps are served from the same origin).
+          auth: { storageKey: 'bqm-queue-master-auth', persistSession: true },
+        });
+        supabase.auth.onAuthStateChange((_event, session) => {
+          currentUser = session?.user || null;
+          if (_onAuthCallback) _onAuthCallback(currentUser);
+        });
+        const { data } = await supabase.auth.getSession();
+        currentUser = data?.session?.user || null;
+        return await testConnection();
       }
+      console.warn('[Cloud] Supabase client not loaded, using localStorage only');
     } catch (e) {
       console.warn('[Cloud] Init failed:', e.message);
     }
+    return false;
   }
 
   async function testConnection() {
+    if (!supabase) return false;
     try {
       const { error } = await supabase.from('settings').select('key').limit(1);
       if (error) throw error;
@@ -42,6 +63,32 @@ const Cloud = (() => {
   function isConnected() { return connected && supabase !== null; }
 
   function onChange(callback) { _onChangeCallback = callback; }
+  function onRequestsChange(callback) { _onRequestsCallback = callback; }
+  function onError(callback) { _onErrorCallback = callback; }
+  function onAuthChange(callback) { _onAuthCallback = callback; }
+
+  /** Report a failed write; returns false so callers can `return fail(...)`. */
+  function fail(label, error) {
+    console.error(`[Cloud] ${label}:`, error);
+    if (_onErrorCallback) _onErrorCallback(label, error);
+    return false;
+  }
+
+  // ── Auth (queue master) ──────────────────────────────
+  function getUser() { return currentUser; }
+
+  async function signIn(email, password) {
+    if (!supabase) return { error: { message: 'Supabase not loaded' } };
+    const { data, error } = await supabase.auth.signInWithPassword({ email, password });
+    if (!error) currentUser = data.user;
+    return { error };
+  }
+
+  async function signOut() {
+    if (!supabase) return;
+    await supabase.auth.signOut();
+    currentUser = null;
+  }
 
   // ── Players ──────────────────────────────────────────
   async function getPlayers() {
@@ -58,7 +105,7 @@ const Cloud = (() => {
     if (!isConnected()) return null;
     const row = mapPlayerToDB(player);
     const { data, error } = await supabase.from('players').upsert(row, { onConflict: 'id' }).select().single();
-    if (error) { console.error('[Cloud] addPlayer:', error); return null; }
+    if (error) { fail('addPlayer', error); return null; }
     return mapPlayerFromDB(data);
   }
 
@@ -75,52 +122,58 @@ const Cloud = (() => {
     if ('totalPointsLost' in changes) row.total_points_lost = changes.totalPointsLost;
     if ('streak' in changes) row.streak = changes.streak;
     if ('lastMatchAt' in changes) row.last_match_at = changes.lastMatchAt ? new Date(changes.lastMatchAt).toISOString() : null;
+    if (Object.keys(row).length === 0) return true;
     const { error } = await supabase.from('players').update(row).eq('id', id);
-    if (error) { console.error('[Cloud] updatePlayer:', error); return false; }
+    if (error) return fail('updatePlayer', error);
     return true;
   }
 
   async function removePlayer(id) {
     if (!isConnected()) return false;
     const { error } = await supabase.from('players').delete().eq('id', id);
-    if (error) { console.error('[Cloud] removePlayer:', error); return false; }
+    if (error) return fail('removePlayer', error);
     return true;
   }
 
+  /** Upsert players. Columns not sent (e.g. balance) are left untouched. */
   async function upsertPlayerBatch(players) {
     if (!isConnected()) return false;
+    if (players.length === 0) return true;
     const rows = players.map(mapPlayerToDB);
     const { error } = await supabase.from('players').upsert(rows, { onConflict: 'id' });
-    if (error) { console.error('[Cloud] upsertPlayerBatch:', error); return false; }
+    if (error) return fail('upsertPlayerBatch', error);
     return true;
   }
 
   // ── Courts ───────────────────────────────────────────
   async function getCourts() {
     if (!isConnected()) return null;
-    const { data, error } = await supabase.from('courts').select('*').order('id');
+    const { data, error } = await supabase.from('courts').select('*');
     if (error) { console.error('[Cloud] getCourts:', error); return null; }
-    return data.map(c => ({
-      id: c.id,
-      name: c.name,
-      status: c.status,
-      currentMatchId: c.current_match_id,
-    }));
+    return data
+      .map(c => ({ id: c.id, name: c.name, status: c.status, currentMatchId: c.current_match_id }))
+      .sort((a, b) => courtNumber(a.id) - courtNumber(b.id));
   }
 
+  function courtNumber(id) {
+    const n = parseInt(String(id).replace(/\D/g, ''), 10);
+    return isNaN(n) ? 0 : n;
+  }
+
+  /** Make the courts table match `courts`: upsert those, delete any others. */
   async function setCourts(courts) {
     if (!isConnected()) return false;
-    // Clear existing and insert new
-    await supabase.from('courts').delete().neq('id', '');
     const rows = courts.map(c => ({
       id: c.id,
       name: c.name,
       status: c.status,
       current_match_id: c.currentMatchId,
     }));
-    const { error } = await supabase.from('courts').insert(rows);
-    if (error) { console.error('[Cloud] setCourts:', error); return false; }
-    return true;
+    if (rows.length) {
+      const { error } = await supabase.from('courts').upsert(rows, { onConflict: 'id' });
+      if (error) return fail('setCourts', error);
+    }
+    return deleteMissing('courts', 'id', courts.map(c => c.id));
   }
 
   async function updateCourt(id, changes) {
@@ -129,7 +182,7 @@ const Cloud = (() => {
     if ('status' in changes) row.status = changes.status;
     if ('currentMatchId' in changes) row.current_match_id = changes.currentMatchId;
     const { error } = await supabase.from('courts').update(row).eq('id', id);
-    if (error) { console.error('[Cloud] updateCourt:', error); return false; }
+    if (error) return fail('updateCourt', error);
     return true;
   }
 
@@ -148,43 +201,55 @@ const Cloud = (() => {
     }));
   }
 
-  async function setQueue(queueEntries) {
-    if (!isConnected()) return false;
-    await supabase.from('queue').delete().gte('id', 0);
-    if (queueEntries.length === 0) return true;
-    const rows = queueEntries.map((entry, i) => ({
+  function queueRow(entry, position) {
+    return {
       player_id: typeof entry === 'string' ? entry : entry.id,
-      position: i,
+      position,
       queued_at: entry.joinedAt ? new Date(entry.joinedAt).toISOString() : new Date().toISOString(),
       games_played_today: entry.gamesPlayedToday || 0,
-    }));
-    const { error } = await supabase.from('queue').insert(rows);
-    if (error) { console.error('[Cloud] setQueue:', error); return false; }
-    return true;
-  }
-
-  async function enqueue(queueEntry) {
-    if (!isConnected()) return false;
-    // Get max position
-    const { data } = await supabase.from('queue').select('position').order('position', { ascending: false }).limit(1);
-    const nextPos = data && data.length > 0 ? data[0].position + 1 : 0;
-    const playerId = typeof queueEntry === 'string' ? queueEntry : queueEntry.id;
-    const row = {
-      player_id: playerId,
-      position: nextPos,
-      queued_at: queueEntry.joinedAt ? new Date(queueEntry.joinedAt).toISOString() : new Date().toISOString(),
-      games_played_today: queueEntry.gamesPlayedToday || 0,
     };
-    const { error } = await supabase.from('queue').insert(row);
-    if (error) { console.error('[Cloud] enqueue:', error); return false; }
+  }
+
+  /**
+   * Make the queue table match `queueEntries` (order = position).
+   * Upserts first, then removes rows no longer present, so the table is never
+   * empty in between (players watching the queue don't see it flash empty).
+   */
+  async function setQueue(queueEntries) {
+    if (!isConnected()) return false;
+    const rows = queueEntries.map((entry, i) => queueRow(entry, i));
+    if (rows.length) {
+      const { error } = await supabase.from('queue').upsert(rows, { onConflict: 'player_id' });
+      if (error) return fail('setQueue', error);
+    }
+    return deleteMissing('queue', 'player_id', rows.map(r => r.player_id));
+  }
+
+  /** Append one entry or an array of entries to the end of the queue (one round trip for positions). */
+  async function enqueue(queueEntries) {
+    if (!isConnected()) return false;
+    const entries = Array.isArray(queueEntries) ? queueEntries : [queueEntries];
+    if (entries.length === 0) return true;
+    const { data, error: posErr } = await supabase.from('queue').select('position').order('position', { ascending: false }).limit(1);
+    if (posErr) return fail('enqueue', posErr);
+    const nextPos = data && data.length > 0 ? data[0].position + 1 : 0;
+    const rows = entries.map((e, i) => queueRow(e, nextPos + i));
+    const { error } = await supabase.from('queue').upsert(rows, { onConflict: 'player_id' });
+    if (error) return fail('enqueue', error);
     return true;
   }
 
-  async function dequeue(playerId) {
+  async function dequeue(playerIds) {
     if (!isConnected()) return false;
-    const { error } = await supabase.from('queue').delete().eq('player_id', playerId);
-    if (error) { console.error('[Cloud] dequeue:', error); return false; }
+    const ids = Array.isArray(playerIds) ? playerIds : [playerIds];
+    if (ids.length === 0) return true;
+    const { error } = await supabase.from('queue').delete().in('player_id', ids);
+    if (error) return fail('dequeue', error);
     return true;
+  }
+
+  async function clearQueue() {
+    return deleteMissing('queue', 'player_id', []);
   }
 
   // ── Matches ──────────────────────────────────────────
@@ -213,22 +278,30 @@ const Cloud = (() => {
 
   async function createMatch(match) {
     if (!isConnected()) return null;
-    const row = mapMatchToDB(match);
+    const row = mapMatchToDB({ ...match, isActive: true });
     const { data, error } = await supabase.from('matches').insert(row).select().single();
-    if (error) { console.error('[Cloud] createMatch:', error); return null; }
+    if (error) { fail('createMatch', error); return null; }
     return mapMatchFromDB(data);
   }
 
-  async function finishMatch(id, scoreA, scoreB, winner) {
+  async function finishMatch(id, scoreA, scoreB, winner, endedAt) {
     if (!isConnected()) return false;
     const { error } = await supabase.from('matches').update({
       score_a: scoreA,
       score_b: scoreB,
       winner,
       is_active: false,
-      ended_at: new Date().toISOString(),
+      ended_at: new Date(endedAt || Date.now()).toISOString(),
     }).eq('id', id);
-    if (error) { console.error('[Cloud] finishMatch:', error); return false; }
+    if (error) return fail('finishMatch', error);
+    return true;
+  }
+
+  /** Remove an active match that was cancelled (never part of history). */
+  async function deleteMatch(id) {
+    if (!isConnected()) return false;
+    const { error } = await supabase.from('matches').delete().eq('id', id).eq('is_active', true);
+    if (error) return fail('deleteMatch', error);
     return true;
   }
 
@@ -238,94 +311,155 @@ const Cloud = (() => {
     const { data, error } = await supabase.from('settings').select('*');
     if (error) { console.error('[Cloud] getSettings:', error); return null; }
     const settings = {};
-    for (const row of data) {
-      settings[row.key] = row.value;
-    }
+    for (const row of data) settings[row.key] = row.value;
     return settings;
   }
 
   async function updateSettings(changes) {
     if (!isConnected()) return false;
-    for (const [key, value] of Object.entries(changes)) {
-      const { error } = await supabase.from('settings').upsert({ key, value: JSON.parse(JSON.stringify(value)) });
-      if (error) console.warn('[Cloud] updateSettings error:', error.message);
+    const rows = Object.entries(changes).map(([key, value]) => ({ key, value }));
+    if (rows.length === 0) return true;
+    const { error } = await supabase.from('settings').upsert(rows, { onConflict: 'key' });
+    if (error) return fail('updateSettings', error);
+    return true;
+  }
+
+  // ── Payments ─────────────────────────────────────────
+  async function getPayments() {
+    if (!isConnected()) return null;
+    const { data, error } = await supabase.from('payments').select('*').order('created_at');
+    if (error) {
+      // Table not created yet (migration 002 not applied) → keep local payments.
+      console.warn('[Cloud] getPayments:', error.message);
+      return null;
     }
+    return data.map(r => ({
+      id: r.id,
+      playerId: r.player_id,
+      matchId: r.match_id,
+      amount: Number(r.amount),
+      type: r.type,
+      note: r.note,
+      createdAt: new Date(r.created_at).getTime(),
+    }));
+  }
+
+  async function addPayments(payments) {
+    if (!isConnected()) return false;
+    if (payments.length === 0) return true;
+    const rows = payments.map(p => ({
+      id: p.id,
+      player_id: p.playerId,
+      match_id: p.matchId || null,
+      amount: p.amount,
+      type: p.type,
+      note: p.note || null,
+      created_at: new Date(p.createdAt).toISOString(),
+    }));
+    const { error } = await supabase.from('payments').upsert(rows, { onConflict: 'id' });
+    if (error) return fail('addPayments', error);
+    return true;
+  }
+
+  async function syncPlayerBalance(playerId, balance) {
+    if (!isConnected()) return false;
+    const { error } = await supabase.from('players')
+      .update({ balance: Math.max(0, parseFloat(balance.toFixed(2))) })
+      .eq('id', playerId);
+    if (error) return fail('syncPlayerBalance', error);
     return true;
   }
 
   // ── Full Sync ────────────────────────────────────────
   async function pullAll() {
     if (!isConnected()) return null;
-    const [players, courts, queue, activeMatches, matchHistory, settings] = await Promise.all([
+    const [players, courts, queue, activeMatches, matchHistory, settings, payments] = await Promise.all([
       getPlayers(),
       getCourts(),
       getQueue(),
       getActiveMatches(),
       getMatchHistory(200),
       getSettings(),
+      getPayments(),
     ]);
-    if (!players || !courts) return null; // connection issue
+    // Any failed read → don't overwrite local data with a partial snapshot
+    if (!players || !courts || !queue || !activeMatches || !matchHistory) return null;
     return {
       settings: settings || {},
-      players: players || [],
-      courts: courts || [],
-      queue: queue || [],
-      activeMatches: activeMatches || [],
-      matches: matchHistory || [],
+      players,
+      courts,
+      queue,
+      activeMatches,
+      matches: matchHistory,
+      payments, // null = no cloud payments table yet
     };
   }
 
-  async function pushAll(db) {
+  /**
+   * Make the cloud match local data, one table at a time, stopping at the first error.
+   * Rows are upserted; nothing is deleted unless `prune` is set (used only for
+   * an explicit reset / import / demo load the queue master has confirmed).
+   */
+  async function pushAll(db, { prune = false } = {}) {
     if (!isConnected()) return false;
     try {
-      // Clear and re-insert everything
-      await Promise.all([
-        supabase.from('queue').delete().gte('id', 0),
-        supabase.from('matches').delete().neq('id', '00000000-0000-0000-0000-000000000000'),
-        supabase.from('courts').delete().neq('id', ''),
-        supabase.from('players').delete().neq('id', '00000000-0000-0000-0000-000000000000'),
-      ]);
+      const ok = (await upsertPlayerBatch(db.players))
+        && (await upsertMatches([
+          ...db.activeMatches.map(m => mapMatchToDB({ ...m, isActive: true })),
+          ...db.matches.map(m => mapMatchToDB({ ...m, isActive: false })),
+        ]))
+        && (await setCourts(db.courts))
+        && (await setQueue(db.queue))
+        && (await updateSettings(db.settings))
+        && (await addPayments(db.payments || []));
+      if (!ok) return false;
 
-      // Insert players
-      if (db.players.length > 0) {
-        await supabase.from('players').insert(db.players.map(mapPlayerToDB));
+      if (prune) {
+        const matchIds = [...db.activeMatches, ...db.matches].map(m => m.id);
+        const pruned = (await deleteMissing('matches', 'id', matchIds))
+          && (await deleteMissing('payments', 'id', (db.payments || []).map(p => p.id)))
+          && (await deleteMissing('players', 'id', db.players.map(p => p.id)));
+        if (!pruned) return false;
       }
-      // Insert courts
-      if (db.courts.length > 0) {
-        await setCourts(db.courts);
-      }
-      // Insert queue
-      if (db.queue.length > 0) {
-        await setQueue(db.queue);
-      }
-      // Insert matches (active + history)
-      const allMatches = [
-        ...db.activeMatches.map(m => mapMatchToDB({ ...m, isActive: true })),
-        ...db.matches.map(m => mapMatchToDB({ ...m, isActive: false })),
-      ];
-      if (allMatches.length > 0) {
-        await supabase.from('matches').insert(allMatches);
-      }
-      // Push settings
-      await updateSettings(db.settings);
-
       console.log('[Cloud] ✓ Full push complete');
       return true;
     } catch (e) {
-      console.error('[Cloud] pushAll failed:', e);
+      fail('pushAll', e);
       return false;
     }
   }
 
+  async function upsertMatches(rows) {
+    if (rows.length === 0) return true;
+    const { error } = await supabase.from('matches').upsert(rows, { onConflict: 'id' });
+    if (error) return fail('upsertMatches', error);
+    return true;
+  }
+
+  /** Delete rows of `table` whose `key` is not in `keep`. */
+  async function deleteMissing(table, key, keep) {
+    let q = supabase.from(table).delete();
+    q = keep.length
+      ? q.not(key, 'in', `(${keep.map(v => `"${v}"`).join(',')})`)
+      : q.not(key, 'is', null);
+    const { error } = await q;
+    if (error) return fail(`delete stale ${table}`, error);
+    return true;
+  }
+
   // ── Real-time Subscriptions ──────────────────────────
   function subscribe() {
-    if (!isConnected()) return;
+    if (!isConnected() || _channel) return;
+    const data = table => () => notify(table);
+    const requests = () => { if (_onRequestsCallback) _onRequestsCallback(); };
 
-    supabase.channel('badminton-realtime')
-      .on('postgres_changes', { event: '*', schema: 'public', table: 'players' }, () => notify('players'))
-      .on('postgres_changes', { event: '*', schema: 'public', table: 'courts' }, () => notify('courts'))
-      .on('postgres_changes', { event: '*', schema: 'public', table: 'queue' }, () => notify('queue'))
-      .on('postgres_changes', { event: '*', schema: 'public', table: 'matches' }, () => notify('matches'))
+    _channel = supabase.channel('badminton-realtime')
+      .on('postgres_changes', { event: '*', schema: 'public', table: 'players' }, data('players'))
+      .on('postgres_changes', { event: '*', schema: 'public', table: 'courts' }, data('courts'))
+      .on('postgres_changes', { event: '*', schema: 'public', table: 'queue' }, data('queue'))
+      .on('postgres_changes', { event: '*', schema: 'public', table: 'matches' }, data('matches'))
+      .on('postgres_changes', { event: '*', schema: 'public', table: 'join_requests' }, requests)
+      .on('postgres_changes', { event: '*', schema: 'public', table: 'match_requests' }, requests)
       .subscribe((status) => {
         console.log('[Cloud] Realtime:', status);
       });
@@ -368,7 +502,7 @@ const Cloud = (() => {
       total_points_lost: p.totalPointsLost,
       streak: p.streak,
       last_match_at: p.lastMatchAt ? new Date(p.lastMatchAt).toISOString() : null,
-      created_at: new Date(p.createdAt).toISOString(),
+      created_at: new Date(p.createdAt || Date.now()).toISOString(),
     };
   }
 
@@ -395,7 +529,7 @@ const Cloud = (() => {
       score_a: m.scoreA || 0,
       score_b: m.scoreB || 0,
       winner: m.winner || null,
-      is_active: m.isActive !== undefined ? m.isActive : (m.endedAt ? false : true),
+      is_active: m.isActive !== undefined ? m.isActive : !m.endedAt,
       started_at: new Date(m.startedAt).toISOString(),
       ended_at: m.endedAt ? new Date(m.endedAt).toISOString() : null,
     };
@@ -414,14 +548,17 @@ const Cloud = (() => {
 
   async function approveJoinRequest(requestId, playerId) {
     if (!isConnected()) return false;
-    const { error } = await supabase.from('join_requests')
+    const { data: req, error } = await supabase.from('join_requests')
       .update({ status: 'approved', player_id: playerId })
-      .eq('id', requestId);
-    if (error) return false;
-    // Link device to player
-    const { data: req } = await supabase.from('join_requests').select('device_id').eq('id', requestId).maybeSingle();
-    if (req?.device_id) {
-      await supabase.from('player_devices').upsert({ device_id: req.device_id, player_id: playerId });
+      .eq('id', requestId)
+      .select('device_id, type')
+      .maybeSingle();
+    if (error) return fail('approveJoinRequest', error);
+    // Link device to player (registration only — queue requests are already linked)
+    if (req?.device_id && req.type === 'registration') {
+      const { error: linkErr } = await supabase.from('player_devices')
+        .upsert({ device_id: req.device_id, player_id: playerId });
+      if (linkErr) return fail('link device', linkErr);
     }
     return true;
   }
@@ -431,19 +568,17 @@ const Cloud = (() => {
     const { error } = await supabase.from('join_requests')
       .update({ status: 'rejected' })
       .eq('id', requestId);
-    return !error;
+    if (error) return fail('rejectJoinRequest', error);
+    return true;
   }
 
   async function saveRatingSnapshot(playerId, rating, matchId) {
-    if (!isConnected()) return;
-    await supabase.from('player_rating_history').insert({
+    if (!isConnected()) return false;
+    const { error } = await supabase.from('player_rating_history').insert({
       player_id: playerId, rating, match_id: matchId || null,
     });
-  }
-
-  async function syncPlayerBalance(playerId, balance) {
-    if (!isConnected()) return;
-    await supabase.from('players').update({ balance: Math.max(0, parseFloat(balance.toFixed(2))) }).eq('id', playerId);
+    if (error) return fail('saveRatingSnapshot', error);
+    return true;
   }
 
   // ── Match Requests ────────────────────────────────────────
@@ -457,13 +592,17 @@ const Cloud = (() => {
   }
 
   async function approveMatchRequest(requestId) {
-    if (!isConnected()) return;
-    await supabase.from('match_requests').update({ status: 'approved' }).eq('id', requestId);
+    if (!isConnected()) return false;
+    const { error } = await supabase.from('match_requests').update({ status: 'approved' }).eq('id', requestId);
+    if (error) return fail('approveMatchRequest', error);
+    return true;
   }
 
   async function rejectMatchRequest(requestId) {
-    if (!isConnected()) return;
-    await supabase.from('match_requests').update({ status: 'rejected' }).eq('id', requestId);
+    if (!isConnected()) return false;
+    const { error } = await supabase.from('match_requests').update({ status: 'rejected' }).eq('id', requestId);
+    if (error) return fail('rejectMatchRequest', error);
+    return true;
   }
 
   async function getExclusionsMap() {
@@ -480,14 +619,15 @@ const Cloud = (() => {
 
   return {
     init, isConnected, testConnection,
-    onChange, subscribe,
+    onChange, onRequestsChange, onError, onAuthChange, subscribe,
+    getUser, signIn, signOut,
     getPlayers, addPlayer, updatePlayer, removePlayer, upsertPlayerBatch,
     getCourts, setCourts, updateCourt,
-    getQueue, setQueue, enqueue, dequeue,
-    getActiveMatches, getMatchHistory, createMatch, finishMatch,
+    getQueue, setQueue, enqueue, dequeue, clearQueue,
+    getActiveMatches, getMatchHistory, createMatch, finishMatch, deleteMatch,
     getSettings, updateSettings,
+    getPayments, addPayments, syncPlayerBalance,
     getJoinRequests, approveJoinRequest, rejectJoinRequest, saveRatingSnapshot,
-    syncPlayerBalance,
     getMatchRequests, approveMatchRequest, rejectMatchRequest, getExclusionsMap,
     pullAll, pushAll,
   };

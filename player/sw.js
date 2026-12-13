@@ -1,11 +1,18 @@
-const CACHE_NAME = 'badminton-player-v1';
+// Bump CACHE_VERSION when the precache list changes. App files are fetched
+// network-first, so normal deploys reach players without a bump.
+const CACHE_VERSION = 'v2';
+const CACHE_NAME = `badminton-player-${CACHE_VERSION}`;
 const ASSETS = [
   '/player/',
   '/player/index.html',
+  '/player/manifest.json',
   '/player/css/player.css',
   '/player/js/player-cloud.js',
   '/player/js/player-tips.js',
   '/player/js/player-app.js',
+  '/js/fairness.js',
+  '/player/icons/icon-192.png',
+  '/player/icons/icon-512.png',
 ];
 
 self.addEventListener('install', e => {
@@ -23,21 +30,22 @@ self.addEventListener('activate', e => {
 });
 
 self.addEventListener('fetch', e => {
-  // Network-first for Supabase API calls
-  if (e.request.url.includes('supabase.co')) {
-    e.respondWith(
-      fetch(e.request).catch(() => new Response('{}', { headers: { 'Content-Type': 'application/json' } }))
-    );
-    return;
-  }
-  // Cache-first for app assets
+  const req = e.request;
+  // Only handle same-origin GETs. Supabase API/realtime and CDN requests go
+  // straight to the network, so offline failures surface as real errors
+  // instead of a fake empty response.
+  if (req.method !== 'GET' || new URL(req.url).origin !== self.location.origin) return;
+
+  // Network-first: always serve the latest deploy, fall back to cache offline.
   e.respondWith(
-    caches.match(e.request).then(cached => cached || fetch(e.request).then(res => {
-      if (res.ok) {
-        const clone = res.clone();
-        caches.open(CACHE_NAME).then(c => c.put(e.request, clone));
-      }
-      return res;
-    }))
+    fetch(req)
+      .then(res => {
+        if (res.ok) {
+          const clone = res.clone();
+          caches.open(CACHE_NAME).then(c => c.put(req, clone));
+        }
+        return res;
+      })
+      .catch(() => caches.match(req).then(cached => cached || Response.error()))
   );
 });

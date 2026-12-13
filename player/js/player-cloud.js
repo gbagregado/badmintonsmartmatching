@@ -9,7 +9,10 @@ const PlayerCloud = (() => {
 
   function init() {
     if (window.supabase?.createClient) {
-      sb = window.supabase.createClient(SUPABASE_URL, SUPABASE_KEY);
+      // Players never sign in; don't read or keep any auth session on this origin.
+      sb = window.supabase.createClient(SUPABASE_URL, SUPABASE_KEY, {
+        auth: { persistSession: false, autoRefreshToken: false, storageKey: 'bqm-player-auth' },
+      });
     }
   }
 
@@ -153,8 +156,19 @@ const PlayerCloud = (() => {
     return data || [];
   }
 
-  async function respondToInvite(inviteId, accept) {
+  // PostgREST "function not found" — migration 002 not applied yet.
+  const isMissingRpc = error => error && (error.code === 'PGRST202' || error.code === '42883');
+
+  async function respondToInvite(inviteId, accept, deviceId) {
     if (!ready()) return { error: 'Offline' };
+    // Preferred: server-side function updates the invite and the request status together.
+    const { error: rpcError } = await sb.rpc('respond_to_invite', {
+      p_invite_id: inviteId, p_accept: accept, p_device_id: deviceId,
+    });
+    if (!rpcError) return { ok: true };
+    if (!isMissingRpc(rpcError)) return { error: rpcError };
+
+    // Fallback for databases without migration 002.
     const status = accept ? 'accepted' : 'declined';
     const { error } = await sb.from('match_request_invites')
       .update({ status, responded_at: new Date().toISOString() })
@@ -178,9 +192,13 @@ const PlayerCloud = (() => {
     return { ok: true };
   }
 
-  async function cancelMatchRequest(requestId) {
-    if (!ready()) return;
-    await sb.from('match_requests').update({ status: 'rejected' }).eq('id', requestId);
+  async function cancelMatchRequest(requestId, deviceId) {
+    if (!ready()) return { error: 'Offline' };
+    const { error } = await sb.rpc('cancel_match_request', { p_request_id: requestId, p_device_id: deviceId });
+    if (!error) return { ok: true };
+    if (!isMissingRpc(error)) return { error };
+    const { error: updErr } = await sb.from('match_requests').update({ status: 'rejected' }).eq('id', requestId);
+    return updErr ? { error: updErr } : { ok: true };
   }
 
   function subscribeInvites(playerId, callback) {
@@ -280,6 +298,16 @@ const PlayerCloud = (() => {
     return data || [];
   }
 
+  async function getRecentFinishedMatches(limit = 20) {
+    if (!ready()) return [];
+    const { data } = await sb.from('matches')
+      .select('team_a, team_b, is_active, started_at, ended_at')
+      .eq('is_active', false)
+      .order('ended_at', { ascending: false })
+      .limit(limit);
+    return data || [];
+  }
+
   async function getCompletedMatchCount() {
     if (!ready()) return 0;
     const { count } = await sb.from('matches').select('*', { count: 'exact', head: true }).eq('is_active', false);
@@ -341,7 +369,7 @@ const PlayerCloud = (() => {
     cancelMatchRequest, subscribeInvites, subscribeMatchRequest,
     getExclusions, addExclusion, removeExclusion, getPlayerDevices,
     getPlayer, getAllPlayers,
-    getQueue, getActiveMatches, getPlayerMatches, getCompletedMatchCount,
+    getQueue, getActiveMatches, getPlayerMatches, getCompletedMatchCount, getRecentFinishedMatches,
     getRatingHistory,
     subscribeQueue, subscribeMatches, subscribeJoinRequest, subscribeQueueRequest,
   };
