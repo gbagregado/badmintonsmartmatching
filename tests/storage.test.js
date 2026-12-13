@@ -123,3 +123,10 @@ test('empty settings saved by older versions fall back to defaults', () => {
   assert.equal(s.maxPointsPerSet, 21);
   assert.equal(s.shuttleCost, 3);
 });
+
+test('currency defaults to PHP and can be changed', () => {
+  const DB = setup();
+  assert.equal(DB.get().settings.currency, 'PHP');
+  DB.updateSettings({ currency: 'USD' });
+  assert.equal(DB.get().settings.currency, 'USD');
+});

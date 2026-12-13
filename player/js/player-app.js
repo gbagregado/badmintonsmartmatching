@@ -27,6 +27,7 @@ const PlayerApp = (() => {
   let myExclusions    = [];    // player IDs I've excluded
   let inviteSub       = null;
   let matchReqSub     = null;
+  let currency        = localStorage.getItem('bqm-currency') || Money.DEFAULT_CURRENCY;
 
   // ── Helpers ───────────────────────────────────────────────
   function esc(s) {
@@ -144,6 +145,9 @@ const PlayerApp = (() => {
       PlayerCloud.getQueue().then(d => { queueRows = d; }),
       PlayerCloud.getActiveMatches().then(d => { activeMatches = d; }),
       PlayerCloud.getRecentFinishedMatches(20).then(d => { recentFinished = d; }),
+      PlayerCloud.getCurrency().then(c => {
+        if (c) { currency = Money.normalize(c); localStorage.setItem('bqm-currency', currency); }
+      }),
     ];
     if (linkedId) {
       jobs.push(PlayerCloud.getPlayer(linkedId).then(d => { playerData = d; }));
@@ -426,7 +430,7 @@ const PlayerApp = (() => {
       <div class="shuttle-balance ${balance > 0 ? 'balance-owed' : 'balance-clear'}">
         <span class="balance-icon">${balance > 0 ? '🏸' : '✅'}</span>
         <span class="balance-label">Shuttle Balance</span>
-        <span class="balance-amount">${balance > 0 ? `₱${balance.toFixed(2)} owed` : 'All clear'}</span>
+        <span class="balance-amount">${balance > 0 ? `${Money.format(balance, currency)} owed` : 'All clear'}</span>
       </div>` : '';
 
     // Pending invites (others invited me)

@@ -159,8 +159,11 @@ const App = (() => {
   }
 
   // ── Rendering ────────────────────────────────────────
+  let _currency = null; // settings.currency as of the last render
+
   function render() {
     const db = DB.get();
+    _currency = db.settings.currency;
     renderDashboard(db);
     renderPlayers(db);
     renderQueue(db);
@@ -754,7 +757,7 @@ const App = (() => {
     // Shuttle cost info
     const costInfo = document.getElementById('shuttle-cost-info');
     if (costInfo) {
-      costInfo.textContent = `Shuttle cost: $${Number(db.settings.shuttleCost).toFixed(2)} per player per game`;
+      costInfo.textContent = `Shuttle cost: ${money(db.settings.shuttleCost)} per player per game`;
     }
 
     // Player dropdown for recording payments
@@ -789,12 +792,12 @@ const App = (() => {
 
       tbody.innerHTML = rows.map(({ p, gamesCharged, totalCharged, totalPaid, balance }) => {
         const balanceClass = balance > 0 ? 'payment-owes' : balance < 0 ? 'payment-credit' : 'payment-clear';
-        const balanceStr = balance > 0 ? `$${balance.toFixed(2)}` : balance < 0 ? `-$${Math.abs(balance).toFixed(2)}` : '$0.00';
+        const balanceStr = money(balance);
         return `<tr>
           <td><strong>${esc(p.name)}</strong></td>
           <td>${gamesCharged}</td>
-          <td>$${totalCharged.toFixed(2)}</td>
-          <td>$${totalPaid.toFixed(2)}</td>
+          <td>${money(totalCharged)}</td>
+          <td>${money(totalPaid)}</td>
           <td><span class="badge ${balanceClass}">${balanceStr}</span></td>
           <td>
             ${balance > 0 ? `<button class="btn btn-xs btn-success" data-action="settle" data-id="${esc(p.id)}">Settle</button>` : ''}
@@ -805,7 +808,7 @@ const App = (() => {
       // Total summary
       const totalEl = document.getElementById('payment-total-owed');
       if (totalEl) {
-        totalEl.textContent = `Total outstanding: $${totalOwed.toFixed(2)}`;
+        totalEl.textContent = `Total outstanding: ${money(totalOwed)}`;
       }
     }
 
@@ -827,7 +830,7 @@ const App = (() => {
             return `<div class="payment-log-item">
               <span class="payment-log-icon">${icon}</span>
               <span class="payment-log-name">${name}</span>
-              <span class="payment-log-amount ${esc(pm.type)}">${sign}$${Number(pm.amount).toFixed(2)}</span>
+              <span class="payment-log-amount ${esc(pm.type)}">${sign}${money(pm.amount)}</span>
               <span class="payment-log-note">${esc(pm.note || '')}</span>
               <span class="payment-log-date">${date}</span>
             </div>`;
@@ -842,6 +845,7 @@ const App = (() => {
     const s = db.settings;
     document.getElementById('set-courts').value = s.courtCount;
     document.getElementById('set-mode').value = s.gameMode;
+    renderCurrencyOptions(s.currency);
     document.getElementById('set-shuttle-cost').value = s.shuttleCost;
     document.getElementById('set-challenge').value = s.challengeFactor;
     document.getElementById('set-max-points').value = s.maxPointsPerSet;
@@ -1330,6 +1334,7 @@ const App = (() => {
     const challengeFactor = parseFloat(document.getElementById('set-challenge').value);
     const shuttleCost = parseFloat(document.getElementById('set-shuttle-cost').value) || 0;
     const maxPointsPerSet = parseInt(document.getElementById('set-max-points').value, 10);
+    const currency = Money.normalize(document.getElementById('set-currency').value);
 
     if (!(courtCount >= 1 && courtCount <= 20)) return toast('Courts must be between 1 and 20', 'warning');
     if (!(maxPointsPerSet >= 5 && maxPointsPerSet <= 30)) return toast('Points per game must be between 5 and 30', 'warning');
@@ -1343,7 +1348,7 @@ const App = (() => {
         return toast(`Can't reduce courts: ${result.reason}`, 'warning');
       }
     }
-    DB.updateSettings({ gameMode, challengeFactor, shuttleCost, maxPointsPerSet });
+    DB.updateSettings({ gameMode, challengeFactor, shuttleCost, maxPointsPerSet, currency });
     toast('Settings saved', 'success');
     render();
   }
@@ -1450,7 +1455,7 @@ const App = (() => {
     document.getElementById('pay-amount').value = '';
     document.getElementById('pay-note').value = '';
     const name = playerName(playerId, DB.get());
-    toast(`$${amount.toFixed(2)} payment recorded for ${name}`, 'success');
+    toast(`${money(amount)} payment recorded for ${name}`, 'success');
     render();
   }
 
@@ -1461,8 +1466,8 @@ const App = (() => {
     const name = playerName(playerId, db);
     if (!(await Dialog.confirm({
       title: `Settle ${name}'s balance?`,
-      message: `Records a payment of $${balance.toFixed(2)}, bringing the balance to $0.00.`,
-      confirmText: `Mark $${balance.toFixed(2)} paid`,
+      message: `Records a payment of ${money(balance)}, bringing the balance to ${money(0)}.`,
+      confirmText: `Mark ${money(balance)} paid`,
     }))) return;
     DB.clearPlayerBalance(playerId);
     toast(`${name}'s balance settled!`, 'success');
@@ -1541,6 +1546,39 @@ const App = (() => {
   }
 
   // ── Helpers ──────────────────────────────────────────
+  /** Amount in the currency chosen in Settings. */
+  function money(amount) {
+    return Money.format(amount, _currency ?? DB.get().settings.currency);
+  }
+
+  function previewCurrency(code) {
+    updateCurrencyLabels(Money.normalize(code));
+  }
+
+  function renderCurrencyOptions(current) {
+    const code = Money.normalize(current);
+    const select = document.getElementById('set-currency');
+    if (select) {
+      const list = Money.CURRENCIES.some(c => c.code === code)
+        ? Money.CURRENCIES : [...Money.CURRENCIES, { code, label: code }];
+      select.innerHTML = list
+        .map(c => `<option value="${esc(c.code)}">${esc(c.label)}</option>`).join('');
+      select.value = code;
+    }
+    updateCurrencyLabels(code);
+  }
+
+  /** Symbol in amount labels and the input step (whole units for e.g. JPY). */
+  function updateCurrencyLabels(code) {
+    const sym = Money.symbol(code);
+    const step = Money.step(code);
+    document.querySelectorAll('[data-currency-symbol]').forEach(el => { el.textContent = sym; });
+    const cost = document.getElementById('set-shuttle-cost');
+    if (cost) cost.step = step >= 1 ? '1' : '0.50';
+    const pay = document.getElementById('pay-amount');
+    if (pay) pay.step = String(step);
+  }
+
   function playerName(id, db) {
     const p = db.players.find(pl => pl.id === id);
     return p ? p.name : 'Unknown';
@@ -1618,7 +1656,7 @@ const App = (() => {
     showQRCode, closeQRCode,
     refreshJoinRequests, approveJoinRequest, rejectJoinRequest, addPlayerToQueue, removeFromQueue,
     refreshMatchRequests, approveMatchRequestSet, rejectMatchRequestSet, refreshAllRequests,
-    saveSettings, exportData, importData, resetData, loadDemoData,
+    saveSettings, previewCurrency, exportData, importData, resetData, loadDemoData,
     signIn, signOut,
     pushToCloud, pullFromCloud,
     recordPayment, settlePlayer,

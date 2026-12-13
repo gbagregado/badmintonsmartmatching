@@ -18,6 +18,7 @@ const DB = (() => {
       challengeFactor: 0.15, // 0 = strict team balance, higher = balance matters less vs. wait time & variety
       maxPointsPerSet: 21,   // used to sanity-check entered scores
       shuttleCost: 5.00,     // charged to each player per finished match
+      currency: 'PHP',       // ISO 4217 code, see js/money.js
     },
     players: [],
     courts: [],

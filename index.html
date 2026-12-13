@@ -213,7 +213,7 @@
           <select id="pay-player"></select>
         </div>
         <div class="form-group" style="flex:1">
-          <label for="pay-amount">Amount</label>
+          <label for="pay-amount">Amount (<span data-currency-symbol>₱</span>)</label>
           <input type="number" id="pay-amount" min="0" step="0.01" placeholder="0.00">
         </div>
         <div class="form-group" style="flex:1">
@@ -264,7 +264,11 @@
         </select>
       </div>
       <div class="settings-row">
-        <label>Shuttle Cost per Game ($)</label>
+        <label for="set-currency">Currency</label>
+        <select id="set-currency" onchange="App.previewCurrency(this.value)"></select>
+      </div>
+      <div class="settings-row">
+        <label>Shuttle Cost per Game (<span data-currency-symbol>₱</span>)</label>
         <input type="number" id="set-shuttle-cost" min="0" step="0.50" value="5.00">
       </div>
       <div class="settings-row">
@@ -377,6 +381,7 @@
   <!-- ═══ Scripts ═══ -->
   <script src="https://cdn.jsdelivr.net/npm/qrcodejs@1.0.0/qrcode.min.js"></script>
   <script src="js/dialog.js"></script>
+  <script src="js/money.js"></script>
   <script src="js/storage.js"></script>
   <script src="js/fairness.js"></script>
   <script src="js/cloud.js"></script>

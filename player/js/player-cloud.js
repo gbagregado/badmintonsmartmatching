@@ -255,6 +255,16 @@ const PlayerCloud = (() => {
     return map;
   }
 
+  // ── Settings ──────────────────────────────────────────────
+  /** Currency code chosen by the queue master, or null if unavailable. */
+  async function getCurrency() {
+    if (!ready()) return null;
+    const { data, error } = await sb.from('badminton_settings')
+      .select('value').eq('key', 'currency').maybeSingle();
+    if (error || !data) return null;
+    return typeof data.value === 'string' ? data.value : null;
+  }
+
   // ── Player data ───────────────────────────────────────────
   async function getPlayer(playerId) {
     if (!ready()) return null;
@@ -368,7 +378,7 @@ const PlayerCloud = (() => {
     createMatchRequest, getMyMatchRequest, getMyInvites, respondToInvite,
     cancelMatchRequest, subscribeInvites, subscribeMatchRequest,
     getExclusions, addExclusion, removeExclusion, getPlayerDevices,
-    getPlayer, getAllPlayers,
+    getPlayer, getAllPlayers, getCurrency,
     getQueue, getActiveMatches, getPlayerMatches, getCompletedMatchCount, getRecentFinishedMatches,
     getRatingHistory,
     subscribeQueue, subscribeMatches, subscribeJoinRequest, subscribeQueueRequest,
