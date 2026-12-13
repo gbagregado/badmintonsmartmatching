@@ -293,7 +293,7 @@ const PlayerApp = (() => {
         skillLevel:  document.getElementById('setup-level').value,
       };
 
-      if (!profile.displayName) return alert('Please enter your name.');
+      if (!profile.displayName) return Dialog.alert({ title: 'Name required', message: 'Please enter your name so the queue master knows who you are.' });
 
       localStorage.setItem('playerProfile', JSON.stringify(profile));
 
@@ -696,16 +696,16 @@ const PlayerApp = (() => {
 
   function requestJoinQueue() {
     if (!PlayerCloud.ready()) {
-      alert('You need an internet connection. Ask the queue master to add you manually.');
+      Dialog.alert({ title: 'No connection', message: 'You need an internet connection. Ask the queue master to add you manually.' });
       return;
     }
     if (!linkedId) {
-      alert('Your account is not linked yet. Wait for the queue master to approve your registration first.');
+      Dialog.alert({ title: 'Not approved yet', message: 'Your account is not linked yet. Wait for the queue master to approve your registration first.' });
       return;
     }
     const alreadyInQueue = queueRows.some(r => r.player_id === linkedId);
     if (alreadyInQueue) {
-      alert('You are already in the queue!');
+      Dialog.alert({ title: "You're already in the queue", message: 'Hang tight — the queue master will call you to a court.' });
       return;
     }
 
@@ -722,7 +722,7 @@ const PlayerApp = (() => {
       .then(({ error }) => {
         if (error) {
           hasPendingQueueRequest = false;
-          alert('Failed to send request: ' + (error.message || JSON.stringify(error)));
+          Dialog.alert({ title: "Couldn't send request", message: error.message || 'Please try again.' });
           renderQueueTab(); // restore button
           return;
         }
@@ -754,13 +754,18 @@ const PlayerApp = (() => {
   async function requestLeaveQueue() {
     if (!linkedId) return;
     if (!PlayerCloud.ready()) {
-      alert('No internet connection. Ask the queue master to remove you manually.');
+      Dialog.alert({ title: 'No connection', message: 'Ask the queue master to remove you manually.' });
       return;
     }
-    if (!confirm('Request to leave the queue?')) return;
+    if (!(await Dialog.confirm({
+      title: 'Leave the queue?',
+      message: 'The queue master will be asked to take you out of the queue.',
+      confirmText: 'Request to leave',
+      cancelText: 'Stay',
+    }))) return;
     const { error } = await PlayerCloud.submitLeaveRequest(deviceId, linkedId, profile.displayName);
     if (error) {
-      alert('Failed to send request: ' + (error.message || JSON.stringify(error)));
+      Dialog.alert({ title: "Couldn't send request", message: error.message || 'Please try again.' });
       return;
     }
     toast('Leave request sent to queue master.');
@@ -1056,8 +1061,13 @@ const PlayerApp = (() => {
     }, 50);
   }
 
-  function resetProfile() {
-    if (!confirm('This will remove all local profile data. Continue?')) return;
+  async function resetProfile() {
+    if (!(await Dialog.confirm({
+      title: 'Reset this app?',
+      message: 'Clears your profile from this phone. You will need to register again and be re-approved by the queue master.',
+      confirmText: 'Reset app',
+      danger: true,
+    }))) return;
     localStorage.removeItem('playerProfile');
     localStorage.removeItem('linkedPlayerId');
     localStorage.removeItem('deviceId');

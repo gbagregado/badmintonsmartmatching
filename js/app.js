@@ -840,9 +840,14 @@ const App = (() => {
     render();
   }
 
-  function confirmRemovePlayer(id) {
+  async function confirmRemovePlayer(id) {
     const name = playerName(id, DB.get());
-    if (!confirm(`Remove ${name} from the app?`)) return;
+    if (!(await Dialog.confirm({
+      title: `Remove ${name}?`,
+      message: 'They will be taken off the player list and the queue. Their past matches stay in history.',
+      confirmText: 'Remove player',
+      danger: true,
+    }))) return;
     if (!DB.removePlayer(id)) return toast(`${name} is in a match — finish it first`, 'warning');
     toast(`${name} removed`, 'info');
     render();
@@ -928,7 +933,7 @@ const App = (() => {
     dialog.classList.add('open');
   }
 
-  function submitScore() {
+  async function submitScore() {
     const dialog = document.getElementById('score-dialog');
     const matchId = dialog.dataset.matchId;
     const scoreA = parseInt(document.getElementById('score-a').value, 10);
@@ -941,7 +946,14 @@ const App = (() => {
       return toast('Scores cannot be tied', 'warning');
     }
     const problem = scoreProblem(scoreA, scoreB, Number(DB.get().settings.maxPointsPerSet) || 21);
-    if (problem && !confirm(`${problem}\n\nSave this score anyway?`)) return;
+    if (problem && !(await Dialog.confirm({
+      title: 'Check the score',
+      message: problem,
+      details: [`${document.getElementById('score-team-a').textContent}: ${scoreA}`,
+                `${document.getElementById('score-team-b').textContent}: ${scoreB}`],
+      confirmText: 'Save anyway',
+      cancelText: 'Fix score',
+    }))) return;
 
     // finishMatch updates ratings, history snapshots and the court (locally + cloud)
     const match = DB.finishMatch(matchId, scoreA, scoreB);
@@ -984,14 +996,20 @@ const App = (() => {
     return null;
   }
 
-  function cancelMatch(matchId) {
+  async function cancelMatch(matchId) {
     const db = DB.get();
     const match = db.activeMatches.find(m => m.id === matchId);
     if (!match) return;
     const court = db.courts.find(c => c.id === match.courtId);
-    const names = [...match.teamA, ...match.teamB].map(id => playerName(id, db)).join(', ');
-    if (!confirm(`Cancel the match on ${court?.name || 'this court'}?\n\n${names}\n\n`
-      + 'No score, rating change or shuttle fee will be recorded. Players go back to the queue.')) return;
+    const team = ids => ids.map(id => playerName(id, db)).join(' & ');
+    if (!(await Dialog.confirm({
+      title: `Cancel the match on ${court?.name || 'this court'}?`,
+      details: [team(match.teamA), 'vs', team(match.teamB)],
+      note: 'No score, rating change or shuttle fee will be recorded. Players go back to the queue.',
+      confirmText: 'Cancel match',
+      cancelText: 'Keep playing',
+      danger: true,
+    }))) return;
     if (!DB.cancelMatch(matchId)) return toast('Match not found — it may have ended on another device', 'warning');
     toast('Match cancelled — court is free', 'info');
     render();
@@ -1334,35 +1352,62 @@ const App = (() => {
         if (!DB.importData(reader.result)) return toast('Invalid backup file', 'error');
         toast('Data imported successfully', 'success');
         render();
-        await offerReplaceCloud('Replace the cloud data with this backup?');
+        await offerReplaceCloud({
+          title: 'Replace the cloud data with this backup?',
+          message: 'Cloud players, matches and payments that are not in the backup will be cleared.',
+          confirmText: 'Replace cloud data',
+        });
       };
       reader.readAsText(file);
     };
     input.click();
   }
 
-  function resetData() {
-    if (!confirm('Reset ALL data? This cannot be undone.')) return;
+  async function resetData() {
+    if (!(await Dialog.confirm({
+      title: 'Reset all data?',
+      message: 'Clears every player, match, payment and the queue on this device. This cannot be undone.',
+      note: 'Tip: use Export Backup first if you might need this data.',
+      confirmText: 'Reset everything',
+      danger: true,
+    }))) return;
     DB.localOnly(() => {
       DB.resetAll();
       DB.initCourts(DB.get().settings.courtCount);
     });
     toast('All data reset', 'info');
     render();
-    offerReplaceCloud('Also delete all players, matches and payments from the cloud?');
+    await offerReplaceCloud({
+      title: 'Also clear the cloud?',
+      message: 'Clears all players, matches and payments in Supabase too. Players\' phones will see an empty session.',
+      confirmText: 'Clear cloud data',
+    });
   }
 
-  function loadDemoData() {
-    if (!confirm('Replace ALL data on this device with demo players and matches?')) return;
+  async function loadDemoData() {
+    if (!(await Dialog.confirm({
+      title: 'Load demo data?',
+      message: 'Replaces ALL data on this device with 16 demo players, match history and two live matches.',
+      confirmText: 'Load demo data',
+      danger: true,
+    }))) return;
     if (!Seed.force()) return;
     render();
-    offerReplaceCloud('Also replace the cloud data with the demo data? (Players\' phones will see it.)');
+    await offerReplaceCloud({
+      title: 'Send demo data to the cloud?',
+      message: 'Replaces the cloud data with the demo data. Players\' phones will see the demo players.',
+      confirmText: 'Replace cloud data',
+    });
   }
 
   /** After a reset/import/demo load: optionally make the cloud match local exactly. */
-  async function offerReplaceCloud(question) {
+  async function offerReplaceCloud({ title, message, confirmText }) {
     if (typeof Cloud === 'undefined' || !Cloud.isConnected()) return;
-    if (!confirm(question)) {
+    if (!(await Dialog.confirm({
+      title, message, confirmText,
+      cancelText: 'This device only',
+      danger: true,
+    }))) {
       toast('Cloud unchanged — this device will reload cloud data on its next sync', 'info');
       return;
     }
@@ -1385,16 +1430,19 @@ const App = (() => {
     render();
   }
 
-  function settlePlayer(playerId) {
+  async function settlePlayer(playerId) {
     const db = DB.get();
     const balance = DB.getPlayerBalance(playerId, db);
     if (balance <= 0) return toast('Nothing to settle', 'info');
     const name = playerName(playerId, db);
-    if (confirm(`Settle ${name}'s full balance of $${balance.toFixed(2)}?`)) {
-      DB.clearPlayerBalance(playerId);
-      toast(`${name}'s balance settled!`, 'success');
-      render();
-    }
+    if (!(await Dialog.confirm({
+      title: `Settle ${name}'s balance?`,
+      message: `Records a payment of $${balance.toFixed(2)}, bringing the balance to $0.00.`,
+      confirmText: `Mark $${balance.toFixed(2)} paid`,
+    }))) return;
+    DB.clearPlayerBalance(playerId);
+    toast(`${name}'s balance settled!`, 'success');
+    render();
   }
 
   async function pushToCloud() {
