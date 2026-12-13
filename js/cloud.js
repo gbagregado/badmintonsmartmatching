@@ -90,6 +90,30 @@ const Cloud = (() => {
     currentUser = null;
   }
 
+  // ── Upsert helper ────────────────────────────────────
+  /**
+   * Insert-or-update rows keyed by `key`. Uses a single ON CONFLICT upsert;
+   * if the database reports no matching unique constraint (42P10 — seen on
+   * the live settings table), falls back to update-then-insert per row.
+   * @returns {Promise<{error: object|null}>}
+   */
+  async function upsertRows(table, rows, key) {
+    if (rows.length === 0) return { error: null };
+    const { error } = await supabase.from(table).upsert(rows, { onConflict: key });
+    if (!error || error.code !== '42P10') return { error };
+
+    console.warn(`[Cloud] ${table}: no unique constraint on "${key}" — using update/insert per row`);
+    for (const row of rows) {
+      const { data, error: updErr } = await supabase.from(table)
+        .update(row).eq(key, row[key]).select(key);
+      if (updErr) return { error: updErr };
+      if (data && data.length) continue;
+      const { error: insErr } = await supabase.from(table).insert(row);
+      if (insErr) return { error: insErr };
+    }
+    return { error: null };
+  }
+
   // ── Players ──────────────────────────────────────────
   async function getPlayers() {
     if (!isConnected()) return null;
@@ -104,9 +128,9 @@ const Cloud = (() => {
   async function addPlayer(player) {
     if (!isConnected()) return null;
     const row = mapPlayerToDB(player);
-    const { data, error } = await supabase.from('players').upsert(row, { onConflict: 'id' }).select().single();
+    const { error } = await upsertRows('players', [row], 'id');
     if (error) { fail('addPlayer', error); return null; }
-    return mapPlayerFromDB(data);
+    return player;
   }
 
   async function updatePlayer(id, changes) {
@@ -140,7 +164,7 @@ const Cloud = (() => {
     if (!isConnected()) return false;
     if (players.length === 0) return true;
     const rows = players.map(mapPlayerToDB);
-    const { error } = await supabase.from('players').upsert(rows, { onConflict: 'id' });
+    const { error } = await upsertRows('players', rows, 'id');
     if (error) return fail('upsertPlayerBatch', error);
     return true;
   }
@@ -170,7 +194,7 @@ const Cloud = (() => {
       current_match_id: c.currentMatchId,
     }));
     if (rows.length) {
-      const { error } = await supabase.from('courts').upsert(rows, { onConflict: 'id' });
+      const { error } = await upsertRows('courts', rows, 'id');
       if (error) return fail('setCourts', error);
     }
     return deleteMissing('courts', 'id', courts.map(c => c.id));
@@ -219,7 +243,7 @@ const Cloud = (() => {
     if (!isConnected()) return false;
     const rows = queueEntries.map((entry, i) => queueRow(entry, i));
     if (rows.length) {
-      const { error } = await supabase.from('queue').upsert(rows, { onConflict: 'player_id' });
+      const { error } = await upsertRows('queue', rows, 'player_id');
       if (error) return fail('setQueue', error);
     }
     return deleteMissing('queue', 'player_id', rows.map(r => r.player_id));
@@ -234,7 +258,7 @@ const Cloud = (() => {
     if (posErr) return fail('enqueue', posErr);
     const nextPos = data && data.length > 0 ? data[0].position + 1 : 0;
     const rows = entries.map((e, i) => queueRow(e, nextPos + i));
-    const { error } = await supabase.from('queue').upsert(rows, { onConflict: 'player_id' });
+    const { error } = await upsertRows('queue', rows, 'player_id');
     if (error) return fail('enqueue', error);
     return true;
   }
@@ -327,7 +351,7 @@ const Cloud = (() => {
       rows.push({ key, value });
     }
     if (rows.length === 0) return true;
-    const { error } = await supabase.from('settings').upsert(rows, { onConflict: 'key' });
+    const { error } = await upsertRows('settings', rows, 'key');
     if (error) return fail('updateSettings', error);
     return true;
   }
@@ -364,7 +388,7 @@ const Cloud = (() => {
       note: p.note || null,
       created_at: new Date(p.createdAt).toISOString(),
     }));
-    const { error } = await supabase.from('payments').upsert(rows, { onConflict: 'id' });
+    const { error } = await upsertRows('payments', rows, 'id');
     if (error) return fail('addPayments', error);
     return true;
   }
@@ -439,7 +463,7 @@ const Cloud = (() => {
 
   async function upsertMatches(rows) {
     if (rows.length === 0) return true;
-    const { error } = await supabase.from('matches').upsert(rows, { onConflict: 'id' });
+    const { error } = await upsertRows('matches', rows, 'id');
     if (error) return fail('upsertMatches', error);
     return true;
   }
@@ -564,8 +588,8 @@ const Cloud = (() => {
     if (error) return fail('approveJoinRequest', error);
     // Link device to player (registration only — queue requests are already linked)
     if (req?.device_id && req.type === 'registration') {
-      const { error: linkErr } = await supabase.from('player_devices')
-        .upsert({ device_id: req.device_id, player_id: playerId });
+      const { error: linkErr } = await upsertRows('player_devices',
+        [{ device_id: req.device_id, player_id: playerId }], 'device_id');
       if (linkErr) return fail('link device', linkErr);
     }
     return true;
