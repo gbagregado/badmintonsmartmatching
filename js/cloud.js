@@ -317,7 +317,15 @@ const Cloud = (() => {
 
   async function updateSettings(changes) {
     if (!isConnected()) return false;
-    const rows = Object.entries(changes).map(([key, value]) => ({ key, value }));
+    const rows = [];
+    for (const [key, value] of Object.entries(changes)) {
+      // value is NOT NULL in the table; NaN/undefined would be sent as null
+      if (value === null || value === undefined || (typeof value === 'number' && !Number.isFinite(value))) {
+        console.warn(`[Cloud] updateSettings: skipping empty setting "${key}"`);
+        continue;
+      }
+      rows.push({ key, value });
+    }
     if (rows.length === 0) return true;
     const { error } = await supabase.from('settings').upsert(rows, { onConflict: 'key' });
     if (error) return fail('updateSettings', error);

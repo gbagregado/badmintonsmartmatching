@@ -28,6 +28,16 @@ const DB = (() => {
     matchAnalyses: [], // local-only log of match analyses
   };
 
+  /** Default settings, overridden only by values that are actually set (null/NaN from old saves are ignored). */
+  function mergeSettings(saved) {
+    const settings = structuredClone(DEFAULT_DATA).settings;
+    for (const [key, value] of Object.entries(saved || {})) {
+      if (value === null || value === undefined || (typeof value === 'number' && !Number.isFinite(value))) continue;
+      settings[key] = value;
+    }
+    return settings;
+  }
+
   function load() {
     try {
       const raw = localStorage.getItem(STORAGE_KEY);
@@ -37,7 +47,7 @@ const DB = (() => {
       return {
         ...structuredClone(DEFAULT_DATA),
         ...data,
-        settings: { ...structuredClone(DEFAULT_DATA).settings, ...(data.settings || {}) },
+        settings: mergeSettings(data.settings),
       };
     } catch {
       return structuredClone(DEFAULT_DATA);
@@ -78,7 +88,7 @@ const DB = (() => {
     }
     const merged = {
       ...structuredClone(DEFAULT_DATA),
-      settings: { ...structuredClone(DEFAULT_DATA).settings, ...remote.settings },
+      settings: mergeSettings(remote.settings),
       players: remote.players,
       courts: remote.courts,
       queue: remote.queue,
@@ -404,7 +414,7 @@ const DB = (() => {
       save({
         ...structuredClone(DEFAULT_DATA),
         ...data,
-        settings: { ...structuredClone(DEFAULT_DATA).settings, ...(data.settings || {}) },
+        settings: mergeSettings(data.settings),
       });
       return true;
     } catch {

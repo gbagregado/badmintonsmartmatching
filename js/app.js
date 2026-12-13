@@ -37,6 +37,7 @@ const App = (() => {
     let pullTimer = null;
     Cloud.onChange((table) => {
       console.log(`[App] Real-time update on: ${table}`);
+      if (_syncHold) { _pullPending = true; return; }
       clearTimeout(pullTimer);
       pullTimer = setTimeout(async () => {
         if (await DB.syncFromCloud()) render();
@@ -50,6 +51,25 @@ const App = (() => {
     Cloud.subscribe();
     updateSyncBadge();
     refreshAllRequests();
+  }
+
+  // While a reset / import / demo load waits for the "replace cloud data?"
+  // answer, realtime pulls are held back so they can't overwrite the new local
+  // data (and get pushed back to the cloud). One pull runs afterwards.
+  let _syncHold = false;
+  let _pullPending = false;
+
+  async function withSyncHold(fn) {
+    _syncHold = true;
+    try {
+      return await fn();
+    } finally {
+      _syncHold = false;
+      if (_pullPending) {
+        _pullPending = false;
+        if (await DB.syncFromCloud()) render();
+      }
+    }
   }
 
   let _reconnectTimer = null;
@@ -78,7 +98,7 @@ const App = (() => {
     const denied = error?.code === '42501' || /row-level security|permission/i.test(error?.message || '');
     toast(denied
       ? 'Cloud rejected the change — sign in as queue master (Settings)'
-      : `Cloud sync failed (${label}) — saved on this device only`, 'error');
+      : `Cloud sync failed (${label}): ${error?.message || error?.code || 'unknown error'} — saved on this device only`, 'error');
   }
 
   function updateSyncBadge() {
@@ -1348,7 +1368,7 @@ const App = (() => {
       const file = e.target.files[0];
       if (!file) return;
       const reader = new FileReader();
-      reader.onload = async () => {
+      reader.onload = () => withSyncHold(async () => {
         if (!DB.importData(reader.result)) return toast('Invalid backup file', 'error');
         toast('Data imported successfully', 'success');
         render();
@@ -1357,7 +1377,7 @@ const App = (() => {
           message: 'Cloud players, matches and payments that are not in the backup will be cleared.',
           confirmText: 'Replace cloud data',
         });
-      };
+      });
       reader.readAsText(file);
     };
     input.click();
@@ -1371,16 +1391,18 @@ const App = (() => {
       confirmText: 'Reset everything',
       danger: true,
     }))) return;
-    DB.localOnly(() => {
-      DB.resetAll();
-      DB.initCourts(DB.get().settings.courtCount);
-    });
-    toast('All data reset', 'info');
-    render();
-    await offerReplaceCloud({
-      title: 'Also clear the cloud?',
-      message: 'Clears all players, matches and payments in Supabase too. Players\' phones will see an empty session.',
-      confirmText: 'Clear cloud data',
+    await withSyncHold(async () => {
+      DB.localOnly(() => {
+        DB.resetAll();
+        DB.initCourts(DB.get().settings.courtCount);
+      });
+      toast('All data reset', 'info');
+      render();
+      await offerReplaceCloud({
+        title: 'Also clear the cloud?',
+        message: 'Clears all players, matches and payments in Supabase too. Players\' phones will see an empty session.',
+        confirmText: 'Clear cloud data',
+      });
     });
   }
 
@@ -1391,12 +1413,14 @@ const App = (() => {
       confirmText: 'Load demo data',
       danger: true,
     }))) return;
-    if (!Seed.force()) return;
-    render();
-    await offerReplaceCloud({
-      title: 'Send demo data to the cloud?',
-      message: 'Replaces the cloud data with the demo data. Players\' phones will see the demo players.',
-      confirmText: 'Replace cloud data',
+    await withSyncHold(async () => {
+      if (!Seed.force()) return;
+      render();
+      await offerReplaceCloud({
+        title: 'Send demo data to the cloud?',
+        message: 'Replaces the cloud data with the demo data. Players\' phones will see the demo players.',
+        confirmText: 'Replace cloud data',
+      });
     });
   }
 

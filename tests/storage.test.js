@@ -114,3 +114,12 @@ test('cancelMatch frees the court and records nothing', () => {
   assert.deepEqual(Array.from(db.queue, q => q.id).sort(), [...ids].sort(), 'players back in queue');
   assert.equal(DB.cancelMatch(m.id), false, 'second cancel is a no-op');
 });
+
+test('empty settings saved by older versions fall back to defaults', () => {
+  const DB = setup();
+  DB.importData(JSON.stringify({ players: [], settings: { courtCount: null, maxPointsPerSet: null, shuttleCost: 3 } }));
+  const s = DB.get().settings;
+  assert.equal(s.courtCount, 4);
+  assert.equal(s.maxPointsPerSet, 21);
+  assert.equal(s.shuttleCost, 3);
+});
