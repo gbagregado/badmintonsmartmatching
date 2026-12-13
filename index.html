@@ -29,6 +29,7 @@
     <button class="tab-btn active" data-tab="dashboard">Dashboard</button>
     <button class="tab-btn" data-tab="players">Players</button>
     <button class="tab-btn" data-tab="queue">Queue</button>
+    <button class="tab-btn" data-tab="sessions">Sessions</button>
     <button class="tab-btn" data-tab="history">History</button>
     <button class="tab-btn" data-tab="payments">Payments</button>
     <button class="tab-btn" data-tab="settings">Settings</button>
@@ -36,6 +37,7 @@
 
   <!-- ═══ Dashboard ═══ -->
   <section id="tab-dashboard" class="tab-panel active">
+    <div id="session-bar" class="session-bar"></div>
     <div class="stats-grid">
       <div class="stat-card">
         <div class="stat-value" id="stat-players">0</div>
@@ -180,6 +182,32 @@
     <div id="match-preview"></div>
   </section>
 
+  <!-- ═══ Sessions ═══ -->
+  <section id="tab-sessions" class="tab-panel">
+    <div id="sessions-list-view">
+      <div class="section-header">
+        <h3>Sessions</h3>
+        <div class="flex-gap">
+          <select id="sessions-filter-schedule" onchange="App.loadSessions()" title="Schedule"></select>
+          <input type="month" id="sessions-filter-month" onchange="App.loadSessions()" title="Month">
+          <button class="btn btn-outline btn-sm" onclick="App.clearSessionFilters()">All</button>
+        </div>
+      </div>
+      <div id="sessions-totals" class="sessions-totals"></div>
+      <div id="sessions-list"></div>
+    </div>
+    <div id="session-report-view" style="display:none">
+      <div class="section-header">
+        <button class="btn btn-outline btn-sm" onclick="App.closeSessionReport()">← All sessions</button>
+        <div class="flex-gap">
+          <button class="btn btn-outline btn-sm" onclick="App.exportSessionCsv('players')">⬇ Players CSV</button>
+          <button class="btn btn-outline btn-sm" onclick="App.exportSessionCsv('transactions')">⬇ Transactions CSV</button>
+        </div>
+      </div>
+      <div id="session-report"></div>
+    </div>
+  </section>
+
   <!-- ═══ History ═══ -->
   <section id="tab-history" class="tab-panel">
     <div class="section-header">
@@ -196,7 +224,7 @@
   <!-- ═══ Payments ═══ -->
   <section id="tab-payments" class="tab-panel">
     <div class="section-header">
-      <h3>Shuttle Payments</h3>
+      <h3>Payments</h3>
       <div class="flex-gap">
         <span class="payment-summary" id="payment-total-owed"></span>
       </div>
@@ -288,6 +316,55 @@
     </div>
 
     <div class="settings-section">
+      <h4>📅 Schedules</h4>
+      <p style="color:var(--text-muted);font-size:.85rem;margin-bottom:12px">
+        Your regular queueing slots. Pick one when you press <strong>Start session</strong>; its courts and fees are used for that night.
+      </p>
+      <div id="schedules-list" class="mb-16"></div>
+      <form id="schedule-form" class="schedule-form" onsubmit="event.preventDefault(); App.saveSchedule()">
+        <input type="hidden" id="sch-id">
+        <div class="form-group" style="flex:2;min-width:180px">
+          <label for="sch-name">Name</label>
+          <input type="text" id="sch-name" placeholder="e.g. Monday Night" maxlength="60">
+        </div>
+        <div class="form-group">
+          <label for="sch-day">Day</label>
+          <select id="sch-day">
+            <option value="">Any day</option>
+            <option value="1">Monday</option><option value="2">Tuesday</option>
+            <option value="3">Wednesday</option><option value="4">Thursday</option>
+            <option value="5">Friday</option><option value="6">Saturday</option>
+            <option value="0">Sunday</option>
+          </select>
+        </div>
+        <div class="form-group">
+          <label for="sch-start">From</label>
+          <input type="time" id="sch-start">
+        </div>
+        <div class="form-group">
+          <label for="sch-end">To</label>
+          <input type="time" id="sch-end">
+        </div>
+        <div class="form-group" style="max-width:90px">
+          <label for="sch-courts">Courts</label>
+          <input type="number" id="sch-courts" min="1" max="20" value="4">
+        </div>
+        <div class="form-group" style="max-width:130px">
+          <label for="sch-entrance">Entrance (<span data-currency-symbol>₱</span>)</label>
+          <input type="number" id="sch-entrance" min="0" step="1" value="0">
+        </div>
+        <div class="form-group" style="max-width:130px">
+          <label for="sch-shuttle">Shuttle/game (<span data-currency-symbol>₱</span>)</label>
+          <input type="number" id="sch-shuttle" min="0" step="0.50" value="0">
+        </div>
+        <div class="flex-gap" style="align-self:flex-end">
+          <button type="submit" class="btn btn-primary btn-sm" id="sch-submit">Add schedule</button>
+          <button type="button" class="btn btn-outline btn-sm" id="sch-cancel" style="display:none" onclick="App.resetScheduleForm()">Cancel</button>
+        </div>
+      </form>
+    </div>
+
+    <div class="settings-section">
       <h4>🔐 Queue Master Sign-in</h4>
       <p style="color:var(--text-muted);font-size:.85rem;margin-bottom:12px">
         Sign in to manage your club. Each club has its own players, queue, courts and settings; players join with the club's QR code or club code.
@@ -365,6 +442,42 @@
         <button class="btn btn-outline btn-sm" onclick="App.closeScoreDialog()">Cancel</button>
         <button class="btn btn-success btn-sm" onclick="App.submitScore()">Submit Score</button>
       </div>
+    </div>
+  </div>
+
+  <!-- ═══ Start Session Dialog ═══ -->
+  <div id="session-dialog" class="dialog-overlay" onclick="event.target===this && App.closeSessionDialog()">
+    <div class="dialog">
+      <h3>▶ Start Session</h3>
+      <form id="session-form" onsubmit="event.preventDefault(); App.confirmStartSession()">
+        <div class="form-group mb-16">
+          <label for="ses-schedule">Schedule</label>
+          <select id="ses-schedule" onchange="App.applySessionSchedule()"></select>
+        </div>
+        <div class="form-group mb-16">
+          <label for="ses-name">Session name</label>
+          <input type="text" id="ses-name" maxlength="80">
+        </div>
+        <div class="form-row">
+          <div class="form-group">
+            <label for="ses-courts">Courts</label>
+            <input type="number" id="ses-courts" min="1" max="20">
+          </div>
+          <div class="form-group">
+            <label for="ses-entrance">Entrance (<span data-currency-symbol>₱</span>)</label>
+            <input type="number" id="ses-entrance" min="0" step="1">
+          </div>
+          <div class="form-group">
+            <label for="ses-shuttle">Shuttle/game (<span data-currency-symbol>₱</span>)</label>
+            <input type="number" id="ses-shuttle" min="0" step="0.50">
+          </div>
+        </div>
+        <p class="session-dialog-note">Each player is charged the entrance once, the first time they join the queue or a court this session. Unpaid amounts carry over to their next visit.</p>
+        <div class="dialog-actions">
+          <button type="button" class="btn btn-outline btn-sm" onclick="App.closeSessionDialog()">Cancel</button>
+          <button type="submit" class="btn btn-success btn-sm">Start session</button>
+        </div>
+      </form>
     </div>
   </div>
 

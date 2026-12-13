@@ -5,6 +5,7 @@ const App = (() => {
   // ── State ────────────────────────────────────────────
   let currentTab = 'dashboard';
   let currentHistoryView = 'results';
+  let _sessionReport = null; // the report open in the Sessions tab
 
   // ── Initialization ───────────────────────────────────
   async function init() {
@@ -245,6 +246,7 @@ const App = (() => {
       panel.classList.toggle('active', panel.id === `tab-${tab}`);
     });
     render();
+    if (tab === 'sessions' && !_sessionReport) loadSessions();
   }
 
   // ── Rendering ────────────────────────────────────────
@@ -253,12 +255,14 @@ const App = (() => {
   function render() {
     const db = DB.get();
     _currency = db.settings.currency;
+    renderSessionBar(db);
     renderDashboard(db);
     renderPlayers(db);
     renderQueue(db);
     renderHistory(db);
     renderPayments(db);
     renderSettings(db);
+    renderSchedules(db);
   }
 
   function renderDashboard(db) {
@@ -1602,6 +1606,458 @@ const App = (() => {
     }
   }
 
+  // ── Sessions ─────────────────────────────────────────
+  const DAYS = ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'];
+
+  function sessionTotals(db, sessionId) {
+    let charged = 0, collected = 0;
+    for (const p of db.payments) {
+      if (p.sessionId !== sessionId) continue;
+      if (p.type === 'charge') charged += p.amount; else collected += p.amount;
+    }
+    return { charged, collected };
+  }
+
+  function renderSessionBar(db) {
+    const el = document.getElementById('session-bar');
+    if (!el) return;
+    const s = db.session;
+    if (!s) {
+      el.className = 'session-bar';
+      el.innerHTML = `
+        <div>
+          <div class="session-bar-title">No session running</div>
+          <div class="session-bar-meta">Start a session so tonight's games, entrance and shuttle fees are kept together.</div>
+        </div>
+        <button class="btn btn-success btn-sm" onclick="App.openSessionDialog()">▶ Start session</button>`;
+      return;
+    }
+    const { charged, collected } = sessionTotals(db, s.id);
+    const started = new Date(s.startedAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+    el.className = 'session-bar open';
+    el.innerHTML = `
+      <div>
+        <div class="session-bar-title">🟢 ${esc(s.name)}</div>
+        <div class="session-bar-meta">Started ${esc(started)} · ${esc(formatDuration(Date.now() - s.startedAt))} ·
+          entrance ${esc(money(s.entranceFee))} · shuttle ${esc(money(s.shuttleCost))}/game</div>
+      </div>
+      <div class="session-bar-stats">
+        <span>👥 <strong>${db.attendance.length}</strong> players</span>
+        <span>🏸 <strong>${db.matches.filter(m => m.sessionId === s.id).length}</strong> games</span>
+        <span>Charged <strong>${esc(money(charged))}</strong></span>
+        <span>Collected <strong class="money-paid">${esc(money(collected))}</strong></span>
+      </div>
+      <button class="btn btn-outline btn-sm" onclick="App.endSession()">■ End session</button>`;
+  }
+
+  function openSessionDialog() {
+    const db = DB.get();
+    if (db.session) return toast(`${db.session.name} is already running`, 'warning');
+    const active = db.schedules.filter(s => s.active);
+    const today = new Date().getDay();
+    const select = document.getElementById('ses-schedule');
+    select.innerHTML = active
+      .map(s => `<option value="${esc(s.id)}">${esc(s.name)}${s.dayOfWeek != null ? ` (${DAYS[s.dayOfWeek]})` : ''}</option>`)
+      .join('') + '<option value="">One-off session (no schedule)</option>';
+    // Today's schedule first, else the first one
+    const todays = active.find(s => s.dayOfWeek === today);
+    select.value = todays?.id || active[0]?.id || '';
+    applySessionSchedule();
+    document.getElementById('session-dialog').classList.add('open');
+  }
+
+  function applySessionSchedule() {
+    const db = DB.get();
+    const schedule = db.schedules.find(s => s.id === document.getElementById('ses-schedule').value);
+    const date = new Date().toLocaleDateString([], { weekday: 'short', month: 'short', day: 'numeric' });
+    document.getElementById('ses-name').value = `${schedule ? schedule.name : 'Open play'} — ${date}`;
+    document.getElementById('ses-courts').value = schedule?.courtCount ?? db.settings.courtCount;
+    document.getElementById('ses-entrance').value = schedule?.entranceFee ?? 0;
+    document.getElementById('ses-shuttle').value = schedule?.shuttleCost ?? db.settings.shuttleCost;
+  }
+
+  function closeSessionDialog() {
+    document.getElementById('session-dialog').classList.remove('open');
+  }
+
+  function confirmStartSession() {
+    const name = document.getElementById('ses-name').value.trim();
+    const courtCount = parseInt(document.getElementById('ses-courts').value, 10);
+    const entranceFee = parseFloat(document.getElementById('ses-entrance').value) || 0;
+    const shuttleCost = parseFloat(document.getElementById('ses-shuttle').value) || 0;
+    if (!name) return toast('Give the session a name', 'warning');
+    if (!(courtCount >= 1 && courtCount <= 20)) return toast('Courts must be between 1 and 20', 'warning');
+    if (entranceFee < 0 || shuttleCost < 0) return toast('Fees cannot be negative', 'warning');
+    const result = DB.startSession({
+      scheduleId: document.getElementById('ses-schedule').value || null,
+      name, courtCount, entranceFee, shuttleCost,
+    });
+    if (!result.ok) return toast(`Can't start: ${result.reason}`, 'warning');
+    closeSessionDialog();
+    toast(`${name} started`, 'success');
+    render();
+  }
+
+  async function endSession() {
+    const db = DB.get();
+    const s = db.session;
+    if (!s) return;
+    if (db.activeMatches.length) {
+      return Dialog.alert({
+        title: 'Matches still on court',
+        message: `Enter the scores (or cancel) the ${db.activeMatches.length} match${db.activeMatches.length > 1 ? 'es' : ''} on court before ending the session.`,
+      });
+    }
+    const { charged, collected } = sessionTotals(db, s.id);
+    const owing = db.attendance
+      .map(id => ({ id, balance: DB.getPlayerBalance(id, db) }))
+      .filter(x => x.balance > 0.005);
+    if (!(await Dialog.confirm({
+      title: `End ${s.name}?`,
+      details: [
+        `${db.attendance.length} players · ${db.matches.filter(m => m.sessionId === s.id).length} games`,
+        `Charged ${money(charged)} · collected ${money(collected)}`,
+        owing.length
+          ? `${owing.length} player${owing.length > 1 ? 's' : ''} still owe ${money(owing.reduce((a, x) => a + x.balance, 0))} (carried over)`
+          : 'Everyone who played is paid up',
+      ],
+      note: 'The queue is cleared. The session report stays under Sessions.',
+      confirmText: 'End session',
+    }))) return;
+    const result = DB.endSession();
+    if (!result.ok) return toast(result.reason, 'warning');
+    toast(`${s.name} ended`, 'success');
+    render();
+    switchTab('sessions');
+    openSessionReport(s.id);
+  }
+
+  // Schedules (Settings)
+  function renderSchedules(db) {
+    const el = document.getElementById('schedules-list');
+    if (!el) return;
+    if (!db.schedules.length) {
+      el.innerHTML = '<div class="empty-state" style="padding:12px">No schedules yet — add your regular queueing nights below.</div>';
+      return;
+    }
+    const sorted = [...db.schedules].sort((a, b) =>
+      (b.active - a.active) || ((a.dayOfWeek ?? 7) - (b.dayOfWeek ?? 7)) || a.name.localeCompare(b.name));
+    el.innerHTML = sorted.map(s => `
+      <div class="schedule-row" style="${s.active ? '' : 'opacity:.55'}">
+        <span class="schedule-row-name">${esc(s.name)}${s.active ? '' : ' (archived)'}</span>
+        <span class="schedule-row-meta">${esc(scheduleWhen(s))} · ${s.courtCount} courts ·
+          entrance ${esc(money(s.entranceFee))} · shuttle ${esc(money(s.shuttleCost))}/game</span>
+        <span class="flex-gap">
+          ${s.active
+            ? `<button class="btn btn-xs" data-action="edit-schedule" data-id="${esc(s.id)}">Edit</button>
+               <button class="btn btn-xs btn-danger" data-action="archive-schedule" data-id="${esc(s.id)}">Archive</button>`
+            : `<button class="btn btn-xs" data-action="restore-schedule" data-id="${esc(s.id)}">Restore</button>`}
+        </span>
+      </div>`).join('');
+  }
+
+  function scheduleWhen(s) {
+    const day = s.dayOfWeek != null ? DAYS[s.dayOfWeek] : 'Any day';
+    const time = s.startTime ? ` ${s.startTime}${s.endTime ? `–${s.endTime}` : ''}` : '';
+    return day + time;
+  }
+
+  function saveSchedule() {
+    const name = document.getElementById('sch-name').value.trim();
+    const day = document.getElementById('sch-day').value;
+    const courtCount = parseInt(document.getElementById('sch-courts').value, 10);
+    const entranceFee = parseFloat(document.getElementById('sch-entrance').value) || 0;
+    const shuttleCost = parseFloat(document.getElementById('sch-shuttle').value) || 0;
+    if (!name) return toast('Give the schedule a name', 'warning');
+    if (!(courtCount >= 1 && courtCount <= 20)) return toast('Courts must be between 1 and 20', 'warning');
+    if (entranceFee < 0 || shuttleCost < 0) return toast('Fees cannot be negative', 'warning');
+    const id = document.getElementById('sch-id').value || null;
+    DB.saveSchedule({
+      id, name, courtCount, entranceFee, shuttleCost,
+      dayOfWeek: day === '' ? null : parseInt(day, 10),
+      startTime: document.getElementById('sch-start').value || null,
+      endTime: document.getElementById('sch-end').value || null,
+    });
+    toast(id ? 'Schedule updated' : 'Schedule added', 'success');
+    resetScheduleForm();
+    render();
+  }
+
+  function editSchedule(id) {
+    const s = DB.get().schedules.find(x => x.id === id);
+    if (!s) return;
+    document.getElementById('sch-id').value = s.id;
+    document.getElementById('sch-name').value = s.name;
+    document.getElementById('sch-day').value = s.dayOfWeek ?? '';
+    document.getElementById('sch-start').value = s.startTime || '';
+    document.getElementById('sch-end').value = s.endTime || '';
+    document.getElementById('sch-courts').value = s.courtCount;
+    document.getElementById('sch-entrance').value = s.entranceFee;
+    document.getElementById('sch-shuttle').value = s.shuttleCost;
+    document.getElementById('sch-submit').textContent = 'Save changes';
+    document.getElementById('sch-cancel').style.display = '';
+    document.getElementById('sch-name').focus();
+  }
+
+  function resetScheduleForm() {
+    document.getElementById('schedule-form').reset();
+    document.getElementById('sch-id').value = '';
+    document.getElementById('sch-submit').textContent = 'Add schedule';
+    document.getElementById('sch-cancel').style.display = 'none';
+  }
+
+  async function archiveSchedule(id) {
+    const s = DB.get().schedules.find(x => x.id === id);
+    if (!s) return;
+    if (!(await Dialog.confirm({
+      title: `Archive ${s.name}?`,
+      message: 'It disappears from "Start session". Its past sessions and reports are kept.',
+      confirmText: 'Archive',
+    }))) return;
+    DB.archiveSchedule(id);
+    render();
+  }
+
+  function restoreSchedule(id) {
+    const s = DB.get().schedules.find(x => x.id === id);
+    if (!s) return;
+    DB.saveSchedule({ ...s, active: true });
+    render();
+  }
+
+  // Sessions tab: list + report (read from the cloud, so old sessions are complete)
+  let _sessionsLoad = 0;
+
+  async function loadSessions() {
+    const listEl = document.getElementById('sessions-list');
+    const totalsEl = document.getElementById('sessions-totals');
+    if (!listEl) return;
+    renderSessionFilters();
+    if (typeof Cloud === 'undefined' || !Cloud.isConnected()) {
+      totalsEl.innerHTML = '';
+      listEl.innerHTML = '<div class="empty-state">Session reports are kept in the cloud — sign in to your club to see them.</div>';
+      return;
+    }
+    const scheduleId = document.getElementById('sessions-filter-schedule').value || undefined;
+    const month = document.getElementById('sessions-filter-month').value; // "2026-12"
+    let from, to;
+    if (month) {
+      const [y, m] = month.split('-').map(Number);
+      from = new Date(y, m - 1, 1).getTime();
+      to = new Date(y, m, 1).getTime();
+    }
+    const load = ++_sessionsLoad;
+    listEl.innerHTML = '<div class="empty-state">Loading sessions…</div>';
+    const sessions = await Cloud.listSessions({ scheduleId, from, to, limit: 200 });
+    if (load !== _sessionsLoad) return; // a newer filter change is loading
+    if (!sessions) {
+      totalsEl.innerHTML = '';
+      listEl.innerHTML = '<div class="empty-state">Couldn\'t load sessions. If this is new, run supabase/003_sessions.sql.</div>';
+      return;
+    }
+    const sum = key => sessions.reduce((a, s) => a + (s[key] || 0), 0);
+    totalsEl.innerHTML = sessions.length ? `
+      <div class="stat-card"><div class="stat-value">${sessions.length}</div><div class="stat-label">Sessions</div></div>
+      <div class="stat-card"><div class="stat-value">${sum('gameCount')}</div><div class="stat-label">Games</div></div>
+      <div class="stat-card"><div class="stat-value">${esc(money(sum('charged')))}</div><div class="stat-label">Charged</div></div>
+      <div class="stat-card"><div class="stat-value">${esc(money(sum('collected')))}</div><div class="stat-label">Collected</div></div>` : '';
+    if (!sessions.length) {
+      listEl.innerHTML = '<div class="empty-state">No sessions match these filters.</div>';
+      return;
+    }
+    const schedules = DB.get().schedules;
+    let lastMonth = '';
+    listEl.innerHTML = sessions.map(s => {
+      const d = new Date(s.startedAt);
+      const monthLabel = d.toLocaleDateString([], { month: 'long', year: 'numeric' });
+      const heading = monthLabel !== lastMonth ? `<h4 class="mt-16 mb-16">${esc(monthLabel)}</h4>` : '';
+      lastMonth = monthLabel;
+      const schedule = schedules.find(x => x.id === s.scheduleId);
+      const when = `${d.toLocaleDateString([], { weekday: 'short', month: 'short', day: 'numeric' })} · `
+        + `${d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}`
+        + (s.endedAt ? `–${new Date(s.endedAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}` : '');
+      return `${heading}
+        <button class="session-card" data-action="open-session" data-id="${esc(s.id)}">
+          <span class="session-card-name">${esc(s.name)}</span>
+          <span class="session-card-date">${s.endedAt ? '' : '<span class="session-live">● LIVE </span>'}${esc(when)}</span>
+          <span class="session-card-stats">
+            ${schedule ? `<span>📅 ${esc(schedule.name)}</span>` : ''}
+            <span>👥 <strong>${s.playerCount}</strong></span>
+            <span>🏸 <strong>${s.gameCount}</strong> games</span>
+            <span>Charged <strong>${esc(money(s.charged))}</strong></span>
+            <span>Collected <strong class="money-paid">${esc(money(s.collected))}</strong></span>
+          </span>
+        </button>`;
+    }).join('');
+  }
+
+  function renderSessionFilters() {
+    const select = document.getElementById('sessions-filter-schedule');
+    if (!select) return;
+    const current = select.value;
+    select.innerHTML = '<option value="">All schedules</option>'
+      + DB.get().schedules.map(s => `<option value="${esc(s.id)}">${esc(s.name)}${s.active ? '' : ' (archived)'}</option>`).join('')
+      + '<option value="none">One-off sessions</option>';
+    select.value = [...select.options].some(o => o.value === current) ? current : '';
+  }
+
+  function clearSessionFilters() {
+    document.getElementById('sessions-filter-schedule').value = '';
+    document.getElementById('sessions-filter-month').value = '';
+    loadSessions();
+  }
+
+  async function openSessionReport(sessionId) {
+    if (typeof Cloud === 'undefined' || !Cloud.isConnected()) return toast('Sign in to your club to see reports', 'warning');
+    document.getElementById('sessions-list-view').style.display = 'none';
+    document.getElementById('session-report-view').style.display = '';
+    const el = document.getElementById('session-report');
+    el.innerHTML = '<div class="empty-state">Loading report…</div>';
+    const report = await Cloud.getSessionReport(sessionId);
+    if (!report) {
+      el.innerHTML = '<div class="empty-state">Couldn\'t load this session.</div>';
+      return;
+    }
+    _sessionReport = buildSessionReport(report, DB.get());
+    renderSessionReport(_sessionReport);
+  }
+
+  function closeSessionReport() {
+    _sessionReport = null;
+    document.getElementById('session-report-view').style.display = 'none';
+    document.getElementById('sessions-list-view').style.display = '';
+    loadSessions();
+  }
+
+  /** Per-player rows for a session (balance = carried-over total today). */
+  function buildSessionReport({ session, attendance, matches, payments }, db) {
+    const ids = new Set(attendance.map(a => a.playerId));
+    for (const m of matches) [...m.teamA, ...m.teamB].forEach(id => ids.add(id));
+    for (const p of payments) ids.add(p.playerId);
+    const players = [...ids].map(id => {
+      const mine = payments.filter(p => p.playerId === id);
+      const sumOf = pred => mine.filter(pred).reduce((a, p) => a + p.amount, 0);
+      const played = matches.filter(m => m.endedAt && (m.teamA.includes(id) || m.teamB.includes(id)));
+      const wins = played.filter(m => (m.winner === 'A' ? m.teamA : m.teamB).includes(id)).length;
+      return {
+        id,
+        name: playerName(id, db),
+        joinedAt: attendance.find(a => a.playerId === id)?.joinedAt || null,
+        games: played.length,
+        wins,
+        entrance: sumOf(p => p.type === 'charge' && p.category === 'entrance'),
+        shuttle: sumOf(p => p.type === 'charge' && p.category === 'shuttle'),
+        other: sumOf(p => p.type === 'charge' && p.category === 'other'),
+        paid: sumOf(p => p.type === 'payment'),
+        balanceNow: DB.getPlayerBalance(id, db),
+      };
+    }).sort((a, b) => a.name.localeCompare(b.name));
+    return { session, matches: matches.filter(m => m.endedAt), payments, players };
+  }
+
+  function renderSessionReport({ session: s, matches, payments, players }) {
+    const db = DB.get();
+    const el = document.getElementById('session-report');
+    const fmtTime = t => new Date(t).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+    const started = new Date(s.startedAt);
+    const owedNow = players.reduce((a, p) => a + Math.max(0, p.balanceNow), 0);
+    el.innerHTML = `
+      <h3>${esc(s.name)} ${s.endedAt ? '' : '<span class="session-live">● LIVE</span>'}</h3>
+      <div class="session-bar-meta mb-16">
+        ${esc(started.toLocaleDateString([], { weekday: 'long', month: 'long', day: 'numeric', year: 'numeric' }))} ·
+        ${esc(fmtTime(s.startedAt))}${s.endedAt ? `–${esc(fmtTime(s.endedAt))} (${esc(formatDuration(s.endedAt - s.startedAt))})` : ''} ·
+        ${s.courtCount} courts · entrance ${esc(money(s.entranceFee))} · shuttle ${esc(money(s.shuttleCost))}/game
+      </div>
+      <div class="sessions-totals">
+        <div class="stat-card"><div class="stat-value">${s.playerCount}</div><div class="stat-label">Players</div></div>
+        <div class="stat-card"><div class="stat-value">${s.gameCount}</div><div class="stat-label">Games</div></div>
+        <div class="stat-card"><div class="stat-value">${esc(money(s.entranceCharged))}</div><div class="stat-label">Entrance</div></div>
+        <div class="stat-card"><div class="stat-value">${esc(money(s.shuttleCharged))}</div><div class="stat-label">Shuttle</div></div>
+        <div class="stat-card"><div class="stat-value money-paid">${esc(money(s.collected))}</div><div class="stat-label">Collected</div></div>
+        <div class="stat-card"><div class="stat-value money-owed">${esc(money(owedNow))}</div><div class="stat-label">Still owed (now)</div></div>
+      </div>
+
+      <div class="report-section">
+        <h4>Players</h4>
+        <div class="table-wrap"><table>
+          <thead><tr><th>Player</th><th>Arrived</th><th>Games</th><th>W/L</th><th>Entrance</th><th>Shuttle</th><th>Paid</th><th>Balance now</th></tr></thead>
+          <tbody>${players.map(p => `<tr>
+            <td><strong>${esc(p.name)}</strong></td>
+            <td>${p.joinedAt ? esc(fmtTime(p.joinedAt)) : '—'}</td>
+            <td>${p.games}</td>
+            <td>${p.wins}/${p.games - p.wins}</td>
+            <td>${esc(money(p.entrance))}</td>
+            <td>${esc(money(p.shuttle))}</td>
+            <td class="money-paid">${esc(money(p.paid))}</td>
+            <td class="${p.balanceNow > 0.005 ? 'money-owed' : ''}">${esc(money(p.balanceNow))}</td>
+          </tr>`).join('') || '<tr><td colspan="8">Nobody attended.</td></tr>'}</tbody>
+        </table></div>
+        <p class="session-dialog-note">"Balance now" is each player's running total across all sessions, including anything carried over.</p>
+      </div>
+
+      <div class="report-section">
+        <h4>Games (${matches.length})</h4>
+        ${matches.map(m => {
+          const team = ids => esc(ids.map(id => playerName(id, db)).join(' & '));
+          return `<div class="history-item">
+            <div class="history-header">
+              <span class="history-court">${esc(String(m.courtId || '?').replace('court-', 'Court '))}</span>
+              <span class="history-date">${esc(fmtTime(m.startedAt))}</span>
+              <span class="history-duration">${esc(formatDuration(m.endedAt - m.startedAt))}</span>
+            </div>
+            <div class="history-teams">
+              <span class="history-team ${m.winner === 'A' ? 'winner' : 'loser'}">${team(m.teamA)}</span>
+              <span class="history-score">${m.scoreA} - ${m.scoreB}</span>
+              <span class="history-team ${m.winner === 'B' ? 'winner' : 'loser'}">${team(m.teamB)}</span>
+            </div>
+          </div>`;
+        }).join('') || '<div class="empty-state">No games finished.</div>'}
+      </div>
+
+      <div class="report-section">
+        <h4>Transactions (${payments.length})</h4>
+        ${payments.map(p => `<div class="payment-log-item">
+            <span class="payment-log-icon">${p.type === 'charge' ? '🔴' : '🟢'}</span>
+            <span class="payment-log-name">${esc(playerName(p.playerId, db))}</span>
+            <span class="payment-log-amount ${esc(p.type)}">${p.type === 'charge' ? '+' : '-'}${esc(money(p.amount))}</span>
+            <span class="payment-log-note">${esc(p.note || CATEGORY_LABEL[p.category] || '')}</span>
+            <span class="payment-log-date">${esc(fmtTime(p.createdAt))}</span>
+          </div>`).join('') || '<div class="empty-state">No transactions.</div>'}
+      </div>`;
+  }
+
+  const CATEGORY_LABEL = { shuttle: 'Shuttle fee', entrance: 'Entrance', payment: 'Payment', other: 'Other' };
+
+  function exportSessionCsv(kind) {
+    const r = _sessionReport;
+    if (!r) return;
+    const db = DB.get();
+    const cell = v => {
+      const s = String(v ?? '');
+      // Quote, and neutralise values a spreadsheet would run as a formula
+      return `"${(/^[=+\-@]/.test(s) ? "'" + s : s).replace(/"/g, '""')}"`;
+    };
+    const num = n => (Math.round(n * 100) / 100).toFixed(2);
+    let rows;
+    if (kind === 'players') {
+      rows = [['Player', 'Arrived', 'Games', 'Wins', 'Losses', 'Entrance', 'Shuttle', 'Other', 'Paid', 'Balance now']]
+        .concat(r.players.map(p => [p.name, p.joinedAt ? new Date(p.joinedAt).toLocaleTimeString() : '',
+          p.games, p.wins, p.games - p.wins, num(p.entrance), num(p.shuttle), num(p.other), num(p.paid), num(p.balanceNow)]));
+    } else {
+      rows = [['Time', 'Player', 'Type', 'Category', 'Amount', 'Note']]
+        .concat(r.payments.map(p => [new Date(p.createdAt).toLocaleString(), playerName(p.playerId, db),
+          p.type, CATEGORY_LABEL[p.category] || p.category, num(p.amount), p.note || '']));
+    }
+    const csv = rows.map(row => row.map(cell).join(',')).join('\r\n');
+    const blob = new Blob(['﻿' + csv], { type: 'text/csv;charset=utf-8' });
+    const a = document.createElement('a');
+    const day = new Date(r.session.startedAt).toISOString().slice(0, 10);
+    a.href = URL.createObjectURL(blob);
+    a.download = `${r.session.name.replace(/[^\w\- ]+/g, '').trim() || 'session'} ${day} ${kind}.csv`;
+    a.click();
+    setTimeout(() => URL.revokeObjectURL(a.href), 1000);
+  }
+
   // ── Event Binding ────────────────────────────────────
   // Buttons rendered from data carry data-action + data-id instead of inline JS,
   // so names typed by players can never become code.
@@ -1620,6 +2076,10 @@ const App = (() => {
     'req-reject':       d => rejectJoinRequest(d.id),
     'mreq-approve':     d => approveMatchRequestSet(d.id),
     'mreq-reject':      d => rejectMatchRequestSet(d.id),
+    'open-session':     d => openSessionReport(d.id),
+    'edit-schedule':    d => editSchedule(d.id),
+    'archive-schedule': d => archiveSchedule(d.id),
+    'restore-schedule': d => restoreSchedule(d.id),
   };
 
   function bindEvents() {
@@ -1742,7 +2202,11 @@ const App = (() => {
 
   // Refresh dashboard data every 30s
   setInterval(() => {
-    if (currentTab === 'dashboard') renderDashboard(DB.get());
+    if (currentTab === 'dashboard') {
+      const db = DB.get();
+      renderSessionBar(db);
+      renderDashboard(db);
+    }
   }, 30000);
 
   return {
@@ -1758,6 +2222,9 @@ const App = (() => {
     refreshMatchRequests, approveMatchRequestSet, rejectMatchRequestSet, refreshAllRequests,
     saveSettings, previewCurrency, exportData, importData, resetData, loadDemoData,
     signIn, signOut, switchClub,
+    openSessionDialog, applySessionSchedule, closeSessionDialog, confirmStartSession, endSession,
+    saveSchedule, resetScheduleForm,
+    loadSessions, clearSessionFilters, closeSessionReport, exportSessionCsv,
     pushToCloud, pullFromCloud,
     recordPayment, settlePlayer,
   };

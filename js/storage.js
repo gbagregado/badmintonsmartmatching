@@ -33,8 +33,12 @@ const DB = (() => {
     queue: [],       // { id, joinedAt, gamesPlayedToday } in queue order
     matches: [],     // match history (newest first)
     activeMatches: [],
-    payments: [],    // { id, playerId, matchId, amount, type: 'charge'|'payment', createdAt, note }
+    payments: [],    // { id, playerId, matchId, sessionId, amount, type: 'charge'|'payment',
+                     //   category: 'shuttle'|'entrance'|'payment'|'other', createdAt, note }
     matchAnalyses: [], // local-only log of match analyses
+    schedules: [],   // { id, name, dayOfWeek, startTime, endTime, courtCount, entranceFee, shuttleCost, active }
+    session: null,   // the open session: { id, scheduleId, name, courtCount, entranceFee, shuttleCost, startedAt }
+    attendance: [],  // player ids who joined the open session (entrance charged once each)
   };
 
   /** Default settings, overridden only by values that are actually set (null/NaN from old saves are ignored). */
@@ -106,6 +110,10 @@ const DB = (() => {
       // null = the cloud has no payments table yet → keep local ledger
       payments: remote.payments ?? local.payments,
       matchAnalyses: local.matchAnalyses || [], // analyses are local-only
+      // undefined = the cloud has no sessions tables yet (003_sessions.sql) → keep local
+      schedules: remote.schedules ?? local.schedules,
+      session: remote.session !== undefined ? remote.session : local.session,
+      attendance: remote.attendance ?? local.attendance,
     };
     save(merged);
     return true;
@@ -225,6 +233,7 @@ const DB = (() => {
       }
     });
     if (added.length) cloud(() => Cloud.enqueue(added));
+    markAttended(added.map(e => e.id));
     return added;
   }
 
@@ -286,6 +295,7 @@ const DB = (() => {
     const match = {
       id: crypto.randomUUID(),
       courtId,
+      sessionId: db.session?.id || null,
       teamA, // array of player IDs
       teamB, // array of player IDs
       scoreA: 0,
@@ -306,6 +316,7 @@ const DB = (() => {
       await Cloud.updateCourt(courtId, { status: 'in-use', currentMatchId: match.id });
       await Cloud.dequeue(allPlayers);
     });
+    markAttended(allPlayers); // put on court straight from the bench
     return match;
   }
 
@@ -460,14 +471,18 @@ const DB = (() => {
     const db = load();
     const match = db.matches.find(m => m.id === matchId) || db.activeMatches.find(m => m.id === matchId);
     if (!match) return;
-    const cost = Number(db.settings.shuttleCost) || 0;
+    // The session's shuttle cost if the match belongs to one, else the default
+    const session = match.sessionId && db.session?.id === match.sessionId ? db.session : null;
+    const cost = Number(session ? session.shuttleCost : db.settings.shuttleCost) || 0;
     if (cost <= 0) return;
     addPaymentEntries([...match.teamA, ...match.teamB].map(pid => ({
       id: crypto.randomUUID(),
       playerId: pid,
       matchId: match.id,
+      sessionId: match.sessionId || null,
       amount: cost,
       type: 'charge',
+      category: 'shuttle',
       createdAt: Date.now(),
       note: 'Shuttle fee',
     })));
@@ -478,11 +493,113 @@ const DB = (() => {
       id: crypto.randomUUID(),
       playerId,
       matchId: null,
+      sessionId: load().session?.id || null,
       amount,
       type: 'payment',
+      category: 'payment',
       createdAt: Date.now(),
       note: note || 'Payment received',
     }]);
+  }
+
+  // ── Schedules & sessions ─────────────────────────────
+  /** Create or update a schedule. @returns the saved schedule */
+  function saveSchedule(input) {
+    const schedule = {
+      id: input.id || crypto.randomUUID(),
+      name: String(input.name).trim(),
+      dayOfWeek: input.dayOfWeek ?? null,
+      startTime: input.startTime || null,
+      endTime: input.endTime || null,
+      courtCount: input.courtCount,
+      entranceFee: input.entranceFee,
+      shuttleCost: input.shuttleCost,
+      active: input.active !== false,
+    };
+    update(db => {
+      const i = db.schedules.findIndex(s => s.id === schedule.id);
+      if (i >= 0) db.schedules[i] = schedule; else db.schedules.push(schedule);
+    });
+    cloud(() => Cloud.saveSchedule(schedule));
+    return schedule;
+  }
+
+  /** Archive a schedule: hidden from "Start session", its past sessions stay. */
+  function archiveSchedule(id) {
+    const schedule = load().schedules.find(s => s.id === id);
+    if (!schedule) return;
+    saveSchedule({ ...schedule, active: false });
+  }
+
+  /**
+   * Open a session. Its courts and fees are copied from the schedule (or the
+   * values given), so editing the schedule later never changes this session.
+   * @returns {{ok: boolean, reason?: string, session?: object}}
+   */
+  function startSession({ scheduleId = null, name, courtCount, entranceFee = 0, shuttleCost = 0 }) {
+    const db = load();
+    if (db.session) return { ok: false, reason: `${db.session.name} is still running — end it first` };
+    const courts = initCourts(courtCount);
+    if (!courts.ok) return courts;
+    const session = {
+      id: crypto.randomUUID(),
+      scheduleId,
+      name: String(name).trim(),
+      courtCount,
+      entranceFee: Number(entranceFee) || 0,
+      shuttleCost: Number(shuttleCost) || 0,
+      startedAt: Date.now(),
+    };
+    update(d => { d.session = session; d.attendance = []; });
+    cloud(() => Cloud.startSession(session));
+    return { ok: true, session };
+  }
+
+  /**
+   * Close the open session and clear the queue. Refuses while a match is on court.
+   * @returns {{ok: boolean, reason?: string, session?: object}}
+   */
+  function endSession() {
+    const db = load();
+    if (!db.session) return { ok: false, reason: 'No session is running' };
+    if (db.activeMatches.length) {
+      return { ok: false, reason: `${db.activeMatches.length} match${db.activeMatches.length > 1 ? 'es are' : ' is'} still on court — enter the scores or cancel first` };
+    }
+    const session = { ...db.session, endedAt: Date.now() };
+    update(d => { d.session = null; d.attendance = []; d.queue = []; });
+    cloud(async () => {
+      await Cloud.endSession(session.id, session.endedAt);
+      await Cloud.clearQueue();
+    });
+    return { ok: true, session };
+  }
+
+  /**
+   * Record players as present in the open session; the first time a player
+   * shows up, charge the session's entrance fee.
+   */
+  function markAttended(playerIds) {
+    const db = load();
+    if (!db.session || !playerIds.length) return;
+    const fresh = [...new Set(playerIds)].filter(id => !db.attendance.includes(id));
+    if (!fresh.length) return;
+    const session = db.session;
+    update(d => { d.attendance.push(...fresh); });
+    cloud(() => Cloud.addAttendance(session.id, fresh));
+    const fee = Number(session.entranceFee) || 0;
+    if (fee > 0) {
+      addPaymentEntries(fresh.map(pid => ({
+        id: crypto.randomUUID(),
+        playerId: pid,
+        matchId: null,
+        sessionId: session.id,
+        amount: fee,
+        type: 'charge',
+        category: 'entrance',
+        createdAt: Date.now(),
+        note: `Entrance — ${session.name}`,
+      })));
+    }
   }
 
   function getPlayerBalance(playerId, db) {
@@ -510,8 +627,10 @@ const DB = (() => {
       id: crypto.randomUUID(),
       playerId,
       matchId: null,
+      sessionId: load().session?.id || null,
       amount: balance,
       type: 'payment',
+      category: 'payment',
       createdAt: Date.now(),
       note: 'Settled full balance',
     }]);
@@ -527,6 +646,7 @@ const DB = (() => {
     exportData, importData, resetAll,
     updateSettings, syncFromCloud,
     chargeMatch, recordPayment, getPlayerBalance, clearPlayerBalance,
+    saveSchedule, archiveSchedule, startSession, endSession,
     saveMatchAnalysis,
     LEVELS, LEVEL_RATINGS,
   };

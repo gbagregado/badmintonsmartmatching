@@ -143,3 +143,60 @@ test('each club keeps its own local data', () => {
   DB.useClub(null);
   assert.equal(DB.get().players.length, 0, 'no-club data is separate too');
 });
+
+test('a session charges entrance once per player and uses its own shuttle cost', () => {
+  const DB = setup();
+  DB.initCourts(2);
+  const ids = fourPlayers(DB);
+  const started = DB.startSession({ name: 'Monday Night', courtCount: 2, entranceFee: 100, shuttleCost: 30 });
+  assert.equal(started.ok, true);
+  const sid = started.session.id;
+
+  DB.enqueueMany(ids);
+  const m = DB.createMatch('court-1', ids.slice(0, 2), ids.slice(2));
+  assert.equal(m.sessionId, sid, 'match tagged with the session');
+  DB.finishMatch(m.id, 21, 15);
+  DB.chargeMatch(m.id);
+  DB.enqueueMany(ids); // back in the queue: no second entrance fee
+
+  const db = DB.get();
+  const entrance = db.payments.filter(p => p.category === 'entrance');
+  const shuttle = db.payments.filter(p => p.category === 'shuttle');
+  assert.equal(entrance.length, 4, 'one entrance charge each');
+  assert.ok(entrance.every(p => p.amount === 100 && p.sessionId === sid));
+  assert.ok(shuttle.every(p => p.amount === 30 && p.sessionId === sid));
+  assert.equal(DB.getPlayerBalance(ids[0], db), 130);
+  assert.deepEqual(Array.from(db.attendance).sort(), [...ids].sort());
+});
+
+test('ending a session needs the courts clear, empties the queue and balances carry over', () => {
+  const DB = setup();
+  DB.initCourts(1);
+  const ids = fourPlayers(DB);
+  DB.startSession({ name: 'Mon', courtCount: 1, entranceFee: 50, shuttleCost: 0 });
+  DB.enqueueMany(ids);
+  const m = DB.createMatch('court-1', ids.slice(0, 2), ids.slice(2));
+  assert.equal(DB.endSession().ok, false, 'match still on court');
+  DB.finishMatch(m.id, 21, 10);
+  DB.enqueueMany(ids);
+  DB.recordPayment(ids[0], 20, '');
+  const ended = DB.endSession();
+  assert.equal(ended.ok, true);
+  assert.equal(DB.get().session, null);
+  assert.equal(DB.get().queue.length, 0);
+
+  DB.startSession({ name: 'Wed', courtCount: 1, entranceFee: 50, shuttleCost: 0 });
+  DB.enqueue(ids[0]);
+  assert.equal(DB.getPlayerBalance(ids[0], DB.get()), 80, '30 carried over + 50 tonight');
+  assert.equal(DB.startSession({ name: 'Again', courtCount: 1 }).ok, false, 'one open session at a time');
+});
+
+test('no session: matches are untagged and no entrance is charged', () => {
+  const DB = setup();
+  DB.initCourts(1);
+  const ids = fourPlayers(DB);
+  DB.enqueueMany(ids);
+  const m = DB.createMatch('court-1', ids.slice(0, 2), ids.slice(2));
+  assert.equal(m.sessionId, null);
+  assert.equal(DB.get().payments.length, 0);
+});

@@ -269,7 +269,8 @@ tr:hover td { background: rgba(108, 92, 231, .05); }
   text-transform: uppercase;
   letter-spacing: .3px;
 }
-input[type="text"], input[type="number"], input[type="email"], input[type="password"], select {
+input[type="text"], input[type="number"], input[type="email"], input[type="password"],
+input[type="time"], input[type="month"], select {
   background: var(--bg);
   border: 1px solid var(--border);
   color: var(--text);
@@ -980,3 +981,48 @@ input[type="range"]::-webkit-slider-thumb {
 .qr-url { font-size: .72rem; color: var(--text-muted); margin-top: 10px; word-break: break-all; }
 .qr-club-code-label { font-size: .78rem; color: var(--text-muted); margin-top: 14px; }
 .qr-club-code { font-size: 1.8rem; font-weight: 700; letter-spacing: .25em; margin-top: 4px; color: var(--text); font-variant-numeric: tabular-nums; }
+
+/* ── Sessions ─────────────────────────────────────── */
+.session-bar {
+  display: flex; align-items: center; gap: 14px; flex-wrap: wrap;
+  padding: 14px 18px; margin-bottom: 18px; border-radius: var(--radius);
+  background: var(--bg-card); border: 1px solid var(--border);
+}
+.session-bar.open { border-color: var(--success); background: rgba(0,184,148,.07); }
+.session-bar-title { font-weight: 700; font-size: 1rem; }
+.session-bar-meta { color: var(--text-muted); font-size: .85rem; }
+.session-bar-stats { display: flex; gap: 16px; flex-wrap: wrap; font-size: .85rem; }
+.session-bar-stats strong { color: var(--text); }
+.session-bar .btn { margin-left: auto; }
+.session-dialog-note { color: var(--text-muted); font-size: .8rem; margin: 8px 0 4px; line-height: 1.4; }
+
+.schedule-form { display: flex; flex-wrap: wrap; gap: 10px; align-items: flex-end; }
+.schedule-form .form-group { flex: 1; min-width: 100px; }
+.schedule-row {
+  display: flex; align-items: center; gap: 12px; flex-wrap: wrap;
+  padding: 10px 14px; border: 1px solid var(--border); border-radius: var(--radius);
+  margin-bottom: 8px; background: var(--bg);
+}
+.schedule-row-name { font-weight: 600; }
+.schedule-row-meta { color: var(--text-muted); font-size: .83rem; }
+.schedule-row .flex-gap { margin-left: auto; }
+
+.sessions-totals { display: flex; gap: 12px; flex-wrap: wrap; margin-bottom: 14px; }
+.sessions-totals .stat-card { flex: 1; min-width: 130px; padding: 12px; }
+.sessions-totals .stat-value { font-size: 1.3rem; }
+.session-card {
+  display: grid; grid-template-columns: 1fr auto; gap: 6px 16px; width: 100%;
+  text-align: left; cursor: pointer; color: var(--text);
+  padding: 14px 16px; margin-bottom: 10px; border-radius: var(--radius);
+  background: var(--bg-card); border: 1px solid var(--border); font: inherit;
+}
+.session-card:hover { border-color: var(--accent); }
+.session-card-name { font-weight: 700; }
+.session-card-date { color: var(--text-muted); font-size: .83rem; }
+.session-card-stats { grid-column: 1 / -1; display: flex; gap: 16px; flex-wrap: wrap; font-size: .85rem; color: var(--text-muted); }
+.session-card-stats strong { color: var(--text); }
+.session-live { color: var(--success); font-weight: 700; font-size: .8rem; }
+.money-owed { color: var(--danger); }
+.money-paid { color: var(--success); }
+.report-section { margin-top: 22px; }
+.report-section h4 { margin-bottom: 10px; }

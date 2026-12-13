@@ -422,15 +422,21 @@ const Cloud = (() => {
       console.warn('[Cloud] getPayments:', error.message);
       return null;
     }
-    return data.map(r => ({
+    return data.map(mapPaymentFromDB);
+  }
+
+  function mapPaymentFromDB(r) {
+    return {
       id: r.id,
       playerId: r.player_id,
       matchId: r.match_id,
+      sessionId: r.session_id || null,
       amount: Number(r.amount),
       type: r.type,
+      category: r.category || (r.type === 'payment' ? 'payment' : 'shuttle'),
       note: r.note,
       createdAt: new Date(r.created_at).getTime(),
-    }));
+    };
   }
 
   async function addPayments(payments) {
@@ -444,6 +450,9 @@ const Cloud = (() => {
       type: p.type,
       note: p.note || null,
       created_at: new Date(p.createdAt).toISOString(),
+      // Only sent when set, so the ledger still syncs before 003_sessions.sql is run
+      ...(p.sessionId ? { session_id: p.sessionId } : {}),
+      ...(p.category && p.category !== 'shuttle' && p.category !== 'payment' ? { category: p.category } : {}),
     }));
     const { error } = await upsertRows(T.payments, rows, 'id');
     if (isMissingTable(error)) return missingTable(T.payments, error); // ledger stays on this device
@@ -463,7 +472,7 @@ const Cloud = (() => {
   // ── Full Sync ────────────────────────────────────────
   async function pullAll() {
     if (!isConnected()) return null;
-    const [players, courts, queue, activeMatches, matchHistory, settings, payments] = await Promise.all([
+    const [players, courts, queue, activeMatches, matchHistory, settings, payments, sessionState] = await Promise.all([
       getPlayers(),
       getCourts(),
       getQueue(),
@@ -471,6 +480,7 @@ const Cloud = (() => {
       getMatchHistory(200),
       getSettings(),
       getPayments(),
+      getSessionState(),
     ]);
     // Any failed read → don't overwrite local data with a partial snapshot
     if (!players || !courts || !queue || !activeMatches || !matchHistory) return null;
@@ -482,6 +492,10 @@ const Cloud = (() => {
       activeMatches,
       matches: matchHistory,
       payments, // null = no cloud payments table yet
+      // undefined fields = no sessions tables yet (003_sessions.sql not run)
+      schedules: sessionState?.schedules,
+      session: sessionState ? sessionState.session : undefined,
+      attendance: sessionState?.attendance,
     };
   }
 
@@ -494,6 +508,7 @@ const Cloud = (() => {
     if (!isConnected()) return false;
     try {
       const ok = (await upsertPlayerBatch(db.players))
+        && (await pushSessionState(db))
         && (await upsertMatches([
           ...db.activeMatches.map(m => mapMatchToDB({ ...m, isActive: true })),
           ...db.matches.map(m => mapMatchToDB({ ...m, isActive: false })),
@@ -508,6 +523,8 @@ const Cloud = (() => {
         const matchIds = [...db.activeMatches, ...db.matches].map(m => m.id);
         const pruned = (await deleteMissing('matches', 'id', matchIds))
           && (await deleteMissing(T.payments, 'id', (db.payments || []).map(p => p.id)))
+          && (await deleteMissing('sessions', 'id', db.session ? [db.session.id] : []))
+          && (await deleteMissing('schedules', 'id', (db.schedules || []).map(s => s.id)))
           && (await deleteMissing('players', 'id', db.players.map(p => p.id)));
         if (!pruned) return false;
       }
@@ -517,6 +534,28 @@ const Cloud = (() => {
       fail('pushAll', e);
       return false;
     }
+  }
+
+  /** Schedules and the open session (sessions must exist before matches/payments point at them). */
+  async function pushSessionState(db) {
+    for (const s of db.schedules || []) {
+      if (!(await saveSchedule(s))) return false;
+    }
+    if (db.session) {
+      const { error } = await upsertRows('sessions', [withClub({
+        id: db.session.id,
+        schedule_id: db.session.scheduleId,
+        name: db.session.name,
+        court_count: db.session.courtCount,
+        entrance_fee: db.session.entranceFee,
+        shuttle_cost: db.session.shuttleCost,
+        started_at: new Date(db.session.startedAt).toISOString(),
+      })], 'id');
+      if (isMissingTable(error)) return missingTable('sessions', error);
+      if (error) return fail('push session', error);
+      if (!(await addAttendance(db.session.id, db.attendance || []))) return false;
+    }
+    return true;
   }
 
   async function upsertMatches(rows) {
@@ -555,6 +594,9 @@ const Cloud = (() => {
         .on('postgres_changes', { event: 'DELETE', schema: 'public', table }, data(table));
     }
     _channel = channel
+      .on('postgres_changes', { event: '*', schema: 'public', table: 'sessions', filter }, data('sessions'))
+      .on('postgres_changes', { event: '*', schema: 'public', table: 'schedules', filter }, data('schedules'))
+      .on('postgres_changes', { event: 'INSERT', schema: 'public', table: 'session_players' }, data('session_players'))
       .on('postgres_changes', { event: '*', schema: 'public', table: 'join_requests', filter }, requests)
       .on('postgres_changes', { event: '*', schema: 'public', table: 'match_requests', filter }, requests)
       .subscribe((status) => {
@@ -620,6 +662,7 @@ const Cloud = (() => {
       winner: row.winner,
       startedAt: new Date(row.started_at).getTime(),
       endedAt: row.ended_at ? new Date(row.ended_at).getTime() : null,
+      sessionId: row.session_id || null,
     };
   }
 
@@ -636,6 +679,162 @@ const Cloud = (() => {
       is_active: m.isActive !== undefined ? m.isActive : !m.endedAt,
       started_at: new Date(m.startedAt).toISOString(),
       ended_at: m.endedAt ? new Date(m.endedAt).toISOString() : null,
+      ...(m.sessionId ? { session_id: m.sessionId } : {}),
+    };
+  }
+
+  // ── Schedules & sessions ─────────────────────────────────
+  function mapScheduleFromDB(r) {
+    return {
+      id: r.id,
+      name: r.name,
+      dayOfWeek: r.day_of_week,
+      startTime: r.start_time ? r.start_time.slice(0, 5) : null,
+      endTime: r.end_time ? r.end_time.slice(0, 5) : null,
+      courtCount: r.court_count,
+      entranceFee: Number(r.entrance_fee),
+      shuttleCost: Number(r.shuttle_cost),
+      active: r.active,
+    };
+  }
+
+  function mapSessionFromDB(r) {
+    return {
+      id: r.id,
+      scheduleId: r.schedule_id,
+      name: r.name,
+      courtCount: r.court_count,
+      entranceFee: Number(r.entrance_fee),
+      shuttleCost: Number(r.shuttle_cost),
+      startedAt: new Date(r.started_at).getTime(),
+      endedAt: r.ended_at ? new Date(r.ended_at).getTime() : null,
+      // session_summaries columns (reports)
+      playerCount: r.player_count != null ? Number(r.player_count) : undefined,
+      gameCount: r.game_count != null ? Number(r.game_count) : undefined,
+      charged: r.charged != null ? Number(r.charged) : undefined,
+      entranceCharged: r.entrance_charged != null ? Number(r.entrance_charged) : undefined,
+      shuttleCharged: r.shuttle_charged != null ? Number(r.shuttle_charged) : undefined,
+      collected: r.collected != null ? Number(r.collected) : undefined,
+    };
+  }
+
+  /**
+   * Schedules, the open session and its attendance. Returns null if the
+   * sessions tables don't exist yet (003_sessions.sql not run).
+   */
+  async function getSessionState() {
+    const [sch, open] = await Promise.all([
+      scoped(supabase.from('schedules').select('*')).order('name'),
+      scoped(supabase.from('sessions').select('*')).is('ended_at', null).limit(1),
+    ]);
+    if (sch.error || open.error) {
+      const error = sch.error || open.error;
+      if (isMissingTable(error)) missingTable('sessions', error);
+      else console.error('[Cloud] getSessionState:', error);
+      return null;
+    }
+    const session = open.data[0] ? mapSessionFromDB(open.data[0]) : null;
+    let attendance = [];
+    if (session) {
+      const { data, error } = await supabase.from('session_players').select('player_id').eq('session_id', session.id);
+      if (error) { console.error('[Cloud] attendance:', error); return null; }
+      attendance = data.map(r => r.player_id);
+    }
+    return { schedules: sch.data.map(mapScheduleFromDB), session, attendance };
+  }
+
+  async function saveSchedule(s) {
+    if (!isConnected()) return false;
+    const { error } = await upsertRows('schedules', [withClub({
+      id: s.id,
+      name: s.name,
+      day_of_week: s.dayOfWeek,
+      start_time: s.startTime,
+      end_time: s.endTime,
+      court_count: s.courtCount,
+      entrance_fee: s.entranceFee,
+      shuttle_cost: s.shuttleCost,
+      active: s.active,
+    })], 'id');
+    if (isMissingTable(error)) return missingTable('schedules', error);
+    if (error) return fail('saveSchedule', error);
+    return true;
+  }
+
+  async function startSession(s) {
+    if (!isConnected()) return false;
+    const { error } = await supabase.from('sessions').insert(withClub({
+      id: s.id,
+      schedule_id: s.scheduleId,
+      name: s.name,
+      court_count: s.courtCount,
+      entrance_fee: s.entranceFee,
+      shuttle_cost: s.shuttleCost,
+      started_at: new Date(s.startedAt).toISOString(),
+    }));
+    if (error) {
+      if (error.code === '23505') return fail('startSession — another session is already open (another QM device?)', error);
+      return fail('startSession', error);
+    }
+    return true;
+  }
+
+  async function endSession(id, endedAt) {
+    if (!isConnected()) return false;
+    const { error } = await scoped(supabase.from('sessions')
+      .update({ ended_at: new Date(endedAt).toISOString(), ended_by: currentUser?.id || null })
+      .eq('id', id));
+    if (error) return fail('endSession', error);
+    return true;
+  }
+
+  async function addAttendance(sessionId, playerIds) {
+    if (!isConnected() || !playerIds.length) return true;
+    const { error } = await supabase.from('session_players').upsert(
+      playerIds.map(pid => ({ session_id: sessionId, player_id: pid })),
+      { onConflict: 'session_id,player_id', ignoreDuplicates: true });
+    if (isMissingTable(error)) return missingTable('session_players', error);
+    if (error) return fail('addAttendance', error);
+    return true;
+  }
+
+  /**
+   * Past and current sessions with totals, newest first.
+   * @param {{scheduleId?: string, from?: number, to?: number, limit?: number}} opts
+   */
+  async function listSessions({ scheduleId, from, to, limit = 100 } = {}) {
+    if (!isConnected()) return null;
+    let q = scoped(supabase.from('session_summaries').select('*'));
+    if (scheduleId === 'none') q = q.is('schedule_id', null);
+    else if (scheduleId) q = q.eq('schedule_id', scheduleId);
+    if (from) q = q.gte('started_at', new Date(from).toISOString());
+    if (to) q = q.lt('started_at', new Date(to).toISOString());
+    const { data, error } = await q.order('started_at', { ascending: false }).limit(limit);
+    if (error) {
+      if (isMissingTable(error)) missingTable('sessions', error);
+      else console.error('[Cloud] listSessions:', error);
+      return null;
+    }
+    return data.map(mapSessionFromDB);
+  }
+
+  /** Everything recorded in one session, read straight from the cloud. */
+  async function getSessionReport(sessionId) {
+    if (!isConnected()) return null;
+    const [summary, attendance, matches, payments] = await Promise.all([
+      scoped(supabase.from('session_summaries').select('*')).eq('id', sessionId).maybeSingle(),
+      supabase.from('session_players').select('player_id, joined_at').eq('session_id', sessionId).order('joined_at'),
+      scoped(supabase.from('matches').select('*')).eq('session_id', sessionId).order('started_at'),
+      scoped(supabase.from(T.payments).select('*')).eq('session_id', sessionId).order('created_at'),
+    ]);
+    const error = summary.error || attendance.error || matches.error || payments.error;
+    if (error) { console.error('[Cloud] getSessionReport:', error); return null; }
+    if (!summary.data) return null;
+    return {
+      session: mapSessionFromDB(summary.data),
+      attendance: attendance.data.map(r => ({ playerId: r.player_id, joinedAt: new Date(r.joined_at).getTime() })),
+      matches: matches.data.map(mapMatchFromDB),
+      payments: payments.data.map(mapPaymentFromDB),
     };
   }
 
@@ -738,5 +937,6 @@ const Cloud = (() => {
     getJoinRequests, approveJoinRequest, rejectJoinRequest, saveRatingSnapshot,
     getMatchRequests, approveMatchRequest, rejectMatchRequest, getExclusionsMap,
     pullAll, pushAll,
+    saveSchedule, startSession, endSession, addAttendance, listSessions, getSessionReport,
   };
 })();
