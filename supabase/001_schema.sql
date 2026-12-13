@@ -77,6 +77,25 @@ CREATE TABLE IF NOT EXISTS settings (
   value JSONB NOT NULL
 );
 
+-- Some live databases have a settings table without a unique key on "key",
+-- which breaks ON CONFLICT (below, and in the app's saves). Add one if
+-- missing, first removing duplicate keys (one row per key is kept).
+DO $$
+BEGIN
+  IF NOT EXISTS (
+    SELECT 1
+    FROM pg_index i
+    JOIN pg_attribute a ON a.attrelid = i.indrelid AND a.attnum = i.indkey[0]
+    WHERE i.indrelid = 'public.settings'::regclass
+      AND i.indisunique AND i.indnkeyatts = 1 AND a.attname = 'key'
+  ) THEN
+    DELETE FROM public.settings a
+      USING public.settings b
+      WHERE a.key = b.key AND a.ctid < b.ctid;
+    ALTER TABLE public.settings ADD CONSTRAINT settings_key_unique UNIQUE (key);
+  END IF;
+END $$;
+
 INSERT INTO settings (key, value) VALUES
   ('courtCount', '4'),
   ('gameMode', '"doubles"'),
