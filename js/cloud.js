@@ -120,6 +120,13 @@ const Cloud = (() => {
   // ── Auth (queue master) ──────────────────────────────
   function getUser() { return currentUser; }
 
+  /** The signed-in queue master's access token (for the AI functions), or null. */
+  async function getAccessToken() {
+    if (!supabase || !currentUser) return null;
+    const { data } = await supabase.auth.getSession();
+    return data?.session?.access_token || null;
+  }
+
   async function signIn(email, password) {
     if (!supabase) return { error: { message: 'Supabase not loaded' } };
     const { data, error } = await supabase.auth.signInWithPassword({ email, password });
@@ -1130,7 +1137,7 @@ const Cloud = (() => {
     init, isConnected, isOnline, testConnection,
     getClub, setClub, getMyClubs,
     onChange, onRequestsChange, onError, onAuthChange, onRsvpChange, subscribe, unsubscribe,
-    getUser, signIn, signUp, signOut,
+    getUser, getAccessToken, signIn, signUp, signOut,
     getExclusionRows, decideExclusion, addMembership,
     getPlanRsvps, getPlayerLogins, resetPlayerPassword,
     getPlayers, addPlayer, updatePlayer, removePlayer, upsertPlayerBatch,

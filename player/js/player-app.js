@@ -2267,6 +2267,59 @@ const PlayerApp = (() => {
     </div>`;
   }
 
+  // ── AI Coach (members; functions/api/coach.js) ─────────────
+  let coachBusy = false;
+  let coachError = '';
+  const coachKey = () => `bqm-coach:${club?.id}`;
+  function localMonday() {
+    const d = new Date();
+    d.setDate(d.getDate() - ((d.getDay() + 6) % 7));
+    return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+  }
+  function savedRecap() {
+    try {
+      const r = JSON.parse(localStorage.getItem(coachKey()) || 'null');
+      return r && r.weekStart === localMonday() ? r : null;
+    } catch { return null; }
+  }
+
+  function coachHtml() {
+    if (!linkedId || typeof AiClient === 'undefined') return '';
+    if (isWalkIn()) {
+      return `<div class="section-block">
+        <h4>${ic('sparkles')} AI Coach</h4>
+        ${lockedCard('sparkles', 'Your weekly recap', 'A personal summary of your week with a tip to try — written by AI from your games.')}
+      </div>`;
+    }
+    if (!isMember()) return '';
+    const recap = savedRecap();
+    const body = coachBusy
+      ? `<div class="coach-loading"><span class="coach-dots"><i></i><i></i><i></i></span> Your coach is looking at your games…</div>`
+      : recap
+        ? `<div class="coach-text">${AiClient.textToHtml(recap.text)}</div>`
+        : `<p class="coach-intro">Get a short recap of your week — highlights, partners, and one thing to try next time.</p>`;
+    return `<div class="section-block coach-card">
+      <h4>${ic('sparkles')} AI Coach <span class="coach-tag">${ic('star')} Members</span></h4>
+      ${body}
+      ${coachError ? `<p class="coach-error">${esc(coachError)}</p>` : ''}
+      ${coachBusy ? '' : `<button type="button" class="btn-coach" onclick="PlayerApp.loadCoach()">
+        ${ic(recap ? 'rotate-ccw' : 'sparkles')} ${recap ? 'Update my recap' : 'Get my weekly recap'}</button>`}
+      <p class="coach-note">Written by AI from your numbers — it can get things wrong.</p>
+    </div>`;
+  }
+
+  async function loadCoach() {
+    if (coachBusy || !club || !deviceId) return;
+    coachBusy = true;
+    coachError = '';
+    renderInsightsTab();
+    const res = await AiClient.coach(club.id, deviceId);
+    coachBusy = false;
+    if (res.error) coachError = res.error;
+    else localStorage.setItem(coachKey(), JSON.stringify({ text: res.text, weekStart: localMonday(), at: res.generatedAt }));
+    renderInsightsTab();
+  }
+
   // ── Insights Tab ──────────────────────────────────────────
   function renderInsightsTab() {
     const el = document.getElementById('tab-insights');
@@ -2298,6 +2351,7 @@ const PlayerApp = (() => {
 
     el.innerHTML = `
       <div class="tab-scroll">
+        ${coachHtml()}
         <div class="section-block">
           <h4>${ic('lightbulb')} Tips for you</h4>
           ${tipsHtml}
@@ -2566,6 +2620,7 @@ const PlayerApp = (() => {
     respondToInvite, cancelMyMatchRequest,
     addExclusion, removeExclusion,
     openOffer, dismissOffer,
+    loadCoach,
     showWelcome, showAccountScreen, createAccountFromProfile, openAccountCard, dismissAccountNudge, signOut,
     rsvp, cancelRsvp, toggleRsvpList,
     editProfile, resetProfile,

@@ -873,3 +873,32 @@ h4 .ic { color: var(--accent); margin-right: 4px; }
   background: rgba(253,203,110,.08); border: 1px solid rgba(253,203,110,.3);
   display: flex; align-items: center; gap: 6px;
 }
+
+/* ── AI Coach ─────────────────────────────────────────────── */
+.coach-card {
+  border-color: rgba(159,122,234,.45);
+  background: linear-gradient(160deg, rgba(159,122,234,.16), rgba(78,205,196,.06) 60%), var(--surface);
+}
+.coach-card h4 { display: flex; align-items: center; gap: 6px; }
+.coach-card h4 .ic { color: var(--purple); }
+.coach-tag { margin-left: auto; display: inline-flex; align-items: center; gap: 4px; font-size: .68rem; font-weight: 800;
+  color: #1a1a2e; background: linear-gradient(135deg, #ffe08a, var(--warning)); padding: 2px 8px; border-radius: 99px; }
+.coach-tag .ic { color: #1a1a2e !important; width: .9em; height: .9em; vertical-align: 0; }
+.coach-text p { margin: 0 0 8px; font-size: .9rem; line-height: 1.5; }
+.coach-text p:first-child { font-size: 1.05rem; font-weight: 800; color: var(--text); }
+.coach-text ul { margin: 0 0 8px; padding-left: 18px; }
+.coach-text li { font-size: .86rem; line-height: 1.45; margin-bottom: 5px; color: var(--text); }
+.coach-intro { font-size: .86rem; color: var(--text-muted); margin-bottom: 10px; line-height: 1.45; }
+.btn-coach {
+  width: 100%; padding: 12px; border-radius: 12px; font-weight: 700; font-size: .9rem; color: #fff;
+  background: linear-gradient(90deg, var(--purple), var(--accent2));
+  display: inline-flex; align-items: center; justify-content: center; gap: 7px; margin-top: 4px;
+}
+.coach-note { font-size: .7rem; color: var(--text-muted); margin-top: 8px; text-align: center; }
+.coach-error { font-size: .82rem; color: var(--danger); margin: 4px 0 6px; }
+.coach-loading { display: flex; align-items: center; gap: 10px; font-size: .86rem; color: var(--text-muted); padding: 10px 0; }
+.coach-dots { display: inline-flex; gap: 4px; }
+.coach-dots i { width: 7px; height: 7px; border-radius: 50%; background: var(--purple); animation: coachDot 1s infinite ease-in-out; }
+.coach-dots i:nth-child(2) { animation-delay: .15s; }
+.coach-dots i:nth-child(3) { animation-delay: .3s; }
+@keyframes coachDot { 0%, 80%, 100% { opacity: .3; transform: scale(.8); } 40% { opacity: 1; transform: scale(1.1); } }

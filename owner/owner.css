@@ -108,3 +108,7 @@ td.owner-row-actions > * + * { margin-left: 4px; }
   .owner-club-actions .btn-danger { margin-left: 0; }
   td.owner-row-actions { white-space: normal; }
 }
+
+/* AI summary dialog */
+#ai-dialog .dialog { max-width: 620px; max-height: 90vh; overflow-y: auto; }
+#ai-dialog .ai-box { margin-bottom: 12px; }

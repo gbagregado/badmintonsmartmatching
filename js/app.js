@@ -2367,6 +2367,14 @@ const App = (() => {
         ${s.rent != null ? `<div class="stat-card" title="${esc(`${s.courtCount} courts × ${s.courtHours ?? 0} h × ${money(s.courtRate)}`)}"><div class="stat-value">${esc(money(s.rent))}</div><div class="stat-label">Court rent</div></div>` : ''}
       </div>
 
+      ${s.endedAt && typeof AiClient !== 'undefined' ? `<div class="report-section ai-box" id="ai-summary">
+        <div class="ai-box-head">
+          <h4>✨ AI summary</h4>
+          <button class="btn btn-primary btn-sm" onclick="App.aiSessionSummary()">✨ Write summary</button>
+        </div>
+        <p class="session-dialog-note">A short report for the owner and a ready-to-post Facebook message, written from this session's numbers.</p>
+      </div>` : ''}
+
       <div class="report-section">
         <h4>Players</h4>
         <div class="table-wrap"><table>
@@ -2417,6 +2425,45 @@ const App = (() => {
   }
 
   const CATEGORY_LABEL = { shuttle: 'Shuttle fee', entrance: 'Entrance', payment: 'Payment', other: 'Other' };
+
+  // ── AI session summary (functions/api/session-summary.js) ──
+  let _aiPost = '';
+  async function aiSessionSummary(force = false) {
+    const box = document.getElementById('ai-summary');
+    const id = _sessionReport?.session?.id;
+    if (!box || !id) return;
+    const token = await Cloud.getAccessToken();
+    if (!token) return toast('Sign in again to use AI summaries', 'warning');
+    box.innerHTML = '<h4>✨ AI summary</h4><div class="ai-loading"><span class="ai-spinner"></span> Writing the summary…</div>';
+    const res = await AiClient.sessionSummary(token, id, force);
+    if (_sessionReport?.session?.id !== id) return; // the report was closed meanwhile
+    if (res.error) {
+      box.innerHTML = `<div class="ai-box-head"><h4>✨ AI summary</h4>
+          <button class="btn btn-outline btn-sm" onclick="App.aiSessionSummary(${force})">Try again</button></div>
+        <p class="ai-error">${esc(res.error)}</p>`;
+      return;
+    }
+    _aiPost = res.post || '';
+    const when = res.generatedAt ? new Date(res.generatedAt).toLocaleString([], { dateStyle: 'medium', timeStyle: 'short' }) : '';
+    box.innerHTML = `
+      <div class="ai-box-head">
+        <h4>✨ AI summary</h4>
+        <button class="btn btn-outline btn-sm" onclick="App.aiSessionSummary(true)">↻ Rewrite</button>
+      </div>
+      <div class="ai-text">${AiClient.textToHtml(res.summary)}</div>
+      ${_aiPost ? `<div class="ai-post">
+        <div class="ai-post-head"><strong>📣 Facebook post</strong>
+          <button class="btn btn-outline btn-sm" onclick="App.copyAiPost()">Copy</button></div>
+        <div class="ai-text">${AiClient.textToHtml(_aiPost)}</div>
+      </div>` : ''}
+      <p class="session-dialog-note">Written by AI from this session's numbers${when ? ` · ${esc(when)}` : ''}. Check it before sharing.</p>`;
+  }
+
+  async function copyAiPost() {
+    if (!_aiPost) return;
+    toast(await AiClient.copy(_aiPost) ? 'Post copied — paste it on Facebook' : "Couldn't copy — select the text instead",
+      'info');
+  }
 
   function exportSessionCsv(kind) {
     const r = _sessionReport;
@@ -2620,7 +2667,7 @@ const App = (() => {
     closePlayerDialog, savePlayerDialog, resetPlayerPassword, openRsvpDialog, closeRsvpDialog, togglePriority, applyMembershipPlan, addMembershipFromDialog,
     openSessionDialog, applySessionSchedule, applySessionKind, closeSessionDialog, confirmStartSession, endSession,
     saveSchedule, resetScheduleForm,
-    loadSessions, clearSessionFilters, closeSessionReport, exportSessionCsv,
+    loadSessions, clearSessionFilters, closeSessionReport, exportSessionCsv, aiSessionSummary, copyAiPost,
     pushToCloud, pullFromCloud,
     recordPayment, settlePlayer,
   };

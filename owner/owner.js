@@ -387,7 +387,10 @@ const Owner = (() => {
         <td class="num">${s.playerCount}</td>
         <td class="num">${s.gameCount}</td>
         <td class="num">${esc(money(s.collected))}</td>
-        <td><button class="icon-btn" data-action="edit-session" data-id="${esc(s.id)}" title="Correct hours / rate">✎</button></td>
+        <td class="owner-row-actions">
+          ${s.endedAt ? `<button class="icon-btn" data-action="ai-summary" data-id="${esc(s.id)}" title="AI summary">✨</button>` : ''}
+          <button class="icon-btn" data-action="edit-session" data-id="${esc(s.id)}" title="Correct hours / rate">✎</button>
+        </td>
       </tr>`).join('')
       || '<tr><td colspan="12">No sessions for these filters.</td></tr>';
   }
@@ -414,6 +417,50 @@ const Owner = (() => {
     document.body.appendChild(a);
     a.click();
     setTimeout(() => { URL.revokeObjectURL(a.href); a.remove(); }, 0);
+  }
+
+  // ── AI session summary (functions/api/session-summary.js) ──
+  let aiSession = null;
+  let aiPost = '';
+
+  function openAiSummary(id) {
+    const s = sessions.find(x => x.id === id);
+    if (!s) return;
+    aiSession = s;
+    $('ai-title').textContent = `✨ ${s.clubName} — ${s.name}`;
+    $('ai-meta').textContent = `${fmtDate(s.startedAt)}, ${fmtTime(s.startedAt)}–${fmtTime(s.endedAt)} · ${s.playerCount} players · ${s.gameCount} games`;
+    $('ai-dialog').classList.add('open');
+    loadAiSummary(false);
+  }
+
+  async function loadAiSummary(force) {
+    const s = aiSession;
+    if (!s) return;
+    aiPost = '';
+    $('ai-copy').hidden = true;
+    $('ai-rewrite').disabled = true;
+    $('ai-body').innerHTML = '<div class="ai-loading"><span class="ai-spinner"></span> Writing the summary…</div>';
+    const { data } = await sb.auth.getSession();
+    const token = data?.session?.access_token;
+    const res = token ? await AiClient.sessionSummary(token, s.id, force) : { error: 'Sign in again.' };
+    if (aiSession !== s) return;
+    $('ai-rewrite').disabled = false;
+    if (res.error) {
+      $('ai-body').innerHTML = `<p class="ai-error">${esc(res.error)}</p>`;
+      return;
+    }
+    aiPost = res.post || '';
+    $('ai-copy').hidden = !aiPost;
+    const when = res.generatedAt ? new Date(res.generatedAt).toLocaleString([], { dateStyle: 'medium', timeStyle: 'short' }) : '';
+    $('ai-body').innerHTML = `<div class="ai-text">${AiClient.textToHtml(res.summary)}</div>
+      ${aiPost ? `<div class="ai-post"><div class="ai-post-head"><strong>📣 Facebook post</strong></div>
+        <div class="ai-text">${AiClient.textToHtml(aiPost)}</div></div>` : ''}
+      <p class="owner-note">Written by AI from the session's numbers${when ? ` · ${esc(when)}` : ''}. Check it before sharing.</p>`;
+  }
+
+  async function copyAiPost() {
+    if (!aiPost) return;
+    toast(await AiClient.copy(aiPost) ? 'Post copied — paste it on Facebook' : "Couldn't copy — select the text instead", 'info');
   }
 
   function openSessionEdit(id) {
@@ -1293,6 +1340,10 @@ const Owner = (() => {
     'remove-qm': el => removeQm(el.dataset.club, el.dataset.user, el.dataset.email),
     'delete-club': el => deleteClub(el.dataset.club),
     'edit-session': el => openSessionEdit(el.dataset.id),
+    'ai-summary': el => openAiSummary(el.dataset.id),
+    'ai-rewrite': () => loadAiSummary(true),
+    'ai-copy-post': () => copyAiPost(),
+    'close-ai': () => { aiSession = null; $('ai-dialog').classList.remove('open'); },
     'close-session-edit': () => closeSessionEdit(),
     'delete-session': () => deleteSession(),
     'clear-session-filters': () => { $('ses-filter-club').value = ''; $('ses-filter-month').value = ''; loadSessions(); },

@@ -247,6 +247,20 @@
     </section>
   </div>
 
+  <!-- ═══ AI session summary ═══ -->
+  <div id="ai-dialog" class="dialog-overlay">
+    <div class="dialog">
+      <h3 id="ai-title">✨ AI summary</h3>
+      <p class="owner-note" id="ai-meta"></p>
+      <div id="ai-body" class="ai-box"></div>
+      <div class="dialog-actions">
+        <button type="button" class="btn btn-outline btn-sm" data-action="ai-rewrite" id="ai-rewrite" style="margin-right:auto">↻ Rewrite</button>
+        <button type="button" class="btn btn-outline btn-sm" data-action="ai-copy-post" id="ai-copy">Copy Facebook post</button>
+        <button type="button" class="btn btn-primary btn-sm" data-action="close-ai">Close</button>
+      </div>
+    </div>
+  </div>
+
   <!-- ═══ Edit session ═══ -->
   <div id="session-edit-dialog" class="dialog-overlay">
     <div class="dialog">
@@ -378,6 +392,7 @@
 
   <script src="../js/money.js"></script>
   <script src="../js/dialog.js"></script>
+  <script src="../js/ai-client.js"></script>
   <script src="owner-lib.js"></script>
   <script src="owner.js"></script>
 </body>

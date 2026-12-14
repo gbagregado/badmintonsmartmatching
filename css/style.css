@@ -1059,3 +1059,22 @@ input[type="range"]::-webkit-slider-thumb {
 .rsvp-pos { color: var(--text-muted); font-size: .8rem; width: 22px; text-align: right; }
 .rsvp-name { flex: 1; }
 #rsvp-dialog h4 { font-size: .9rem; margin-bottom: 6px; }
+
+/* ── AI summary (queue master report + owner page) ───────── */
+.ai-box {
+  border: 1px solid rgba(108,92,231,.45); border-radius: var(--radius); padding: 14px 16px;
+  background: linear-gradient(135deg, rgba(108,92,231,.12), rgba(116,185,255,.06));
+}
+.ai-box-head, .ai-post-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; margin-bottom: 8px; }
+.ai-box-head h4 { margin: 0; }
+.ai-text p { margin: 0 0 6px; line-height: 1.5; }
+.ai-text ul { margin: 0 0 6px; padding-left: 18px; }
+.ai-text li { margin-bottom: 4px; line-height: 1.45; }
+.ai-post { margin-top: 12px; padding: 12px; border-radius: var(--radius); background: var(--bg-card-alt); border: 1px dashed var(--border); }
+.ai-loading { display: flex; align-items: center; gap: 10px; color: var(--text-muted); padding: 6px 0; }
+.ai-spinner {
+  width: 18px; height: 18px; border-radius: 50%; border: 2px solid var(--border); border-top-color: var(--accent);
+  animation: ai-spin .8s linear infinite;
+}
+@keyframes ai-spin { to { transform: rotate(360deg); } }
+.ai-error { color: var(--danger); margin: 0; }
