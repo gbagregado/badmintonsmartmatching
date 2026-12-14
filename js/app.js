@@ -1797,7 +1797,7 @@ const App = (() => {
       render();
       await offerReplaceCloud({
         title: 'Send demo data to the cloud?',
-        message: 'Replaces the cloud data with the demo data. Players\' phones will see the demo players.',
+        message: 'Replaces the cloud data with the demo data. Players\' phones will see the demo players, and phones already linked to a player must be approved again.',
         confirmText: 'Replace cloud data',
       });
     });

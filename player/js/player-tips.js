@@ -4,13 +4,13 @@
 const PlayerTips = (() => {
 
   const BADGES = [
-    { id: 'first-match',   icon: '🏸', label: 'First Match',    desc: 'Played your first game',          check: p => p.matchesPlayed >= 1 },
-    { id: 'ten-games',     icon: '🔟', label: '10 Games',        desc: 'Played 10 matches',               check: p => p.matchesPlayed >= 10 },
-    { id: 'fifty-games',   icon: '🏆', label: '50 Games',        desc: 'Played 50 matches',               check: p => p.matchesPlayed >= 50 },
-    { id: 'century',       icon: '💯', label: 'Century',         desc: 'Played 100 matches',              check: p => p.matchesPlayed >= 100 },
-    { id: 'win-streak-3',  icon: '🔥', label: 'Hot Streak',      desc: 'Won 3 in a row',                  check: p => p.streak >= 3 },
-    { id: 'win-streak-5',  icon: '⚡', label: 'On Fire',         desc: 'Won 5 in a row',                  check: p => p.streak >= 5 },
-    { id: 'iron-player',   icon: '💪', label: 'Iron Player',     desc: 'Played 5+ games in one day',      check: (p, matches) => {
+    { id: 'first-match',   icon: 'shuttle', label: 'First Match',    desc: 'Played your first game',          check: p => p.matchesPlayed >= 1 },
+    { id: 'ten-games',     icon: 'hash', label: '10 Games',        desc: 'Played 10 matches',               check: p => p.matchesPlayed >= 10 },
+    { id: 'fifty-games',   icon: 'trophy', label: '50 Games',        desc: 'Played 50 matches',               check: p => p.matchesPlayed >= 50 },
+    { id: 'century',       icon: 'gem', label: 'Century',         desc: 'Played 100 matches',              check: p => p.matchesPlayed >= 100 },
+    { id: 'win-streak-3',  icon: 'flame', label: 'Hot Streak',      desc: 'Won 3 in a row',                  check: p => p.streak >= 3 },
+    { id: 'win-streak-5',  icon: 'zap', label: 'On Fire',         desc: 'Won 5 in a row',                  check: p => p.streak >= 5 },
+    { id: 'iron-player',   icon: 'dumbbell', label: 'Iron Player',     desc: 'Played 5+ games in one day',      check: (p, matches) => {
       if (!matches.length) return false;
       const counts = {};
       matches.forEach(m => {
@@ -19,7 +19,7 @@ const PlayerTips = (() => {
       });
       return Object.values(counts).some(c => c >= 5);
     }},
-    { id: 'comeback',      icon: '🔄', label: 'Comeback Kid',   desc: 'Won after a 3-loss streak',       check: (p, matches) => {
+    { id: 'comeback',      icon: 'rotate-ccw', label: 'Comeback Kid',   desc: 'Won after a 3-loss streak',       check: (p, matches) => {
       if (matches.length < 4) return false;
       for (let i = 3; i < matches.length; i++) {
         const prev3 = matches.slice(i-3, i);
@@ -42,42 +42,42 @@ const PlayerTips = (() => {
 
     // Streak tips
     if (player.streak >= 5) {
-      tips.push({ icon: '🔥', type: 'success', title: `${player.streak}-game win streak!`, text: "You're in peak form right now. Keep the pressure up and maintain your consistency." });
+      tips.push({ icon: 'flame', type: 'success', title: `${player.streak}-game win streak!`, text: "You're in peak form right now. Keep the pressure up and maintain your consistency." });
     } else if (player.streak >= 3) {
-      tips.push({ icon: '⚡', type: 'success', title: `${player.streak} wins in a row`, text: 'Good momentum. Stay focused and trust your game.' });
+      tips.push({ icon: 'zap', type: 'success', title: `${player.streak} wins in a row`, text: 'Good momentum. Stay focused and trust your game.' });
     } else if (player.streak <= -4) {
-      tips.push({ icon: '💙', type: 'info', title: `Tough run (${Math.abs(player.streak)} losses)`, text: 'Take a short break and reset mentally. Focus on placement and net play rather than trying to force winners.' });
+      tips.push({ icon: 'heart', type: 'info', title: `Tough run (${Math.abs(player.streak)} losses)`, text: 'Take a short break and reset mentally. Focus on placement and net play rather than trying to force winners.' });
     } else if (player.streak <= -2) {
-      tips.push({ icon: '🎯', type: 'warning', title: 'Two losses in a row', text: 'Check your serve routine and court positioning. Small adjustments often break a losing streak.' });
+      tips.push({ icon: 'target', type: 'warning', title: 'Two losses in a row', text: 'Check your serve routine and court positioning. Small adjustments often break a losing streak.' });
     }
 
     // Win rate trend (last 10)
     if (winRate10 !== null && last10.length >= 5) {
       if (winRate10 >= 0.70) {
-        tips.push({ icon: '📈', type: 'success', title: 'Dominant form lately', text: `You've won ${Math.round(winRate10 * 100)}% of your last ${last10.length} games. Consider stepping up to a higher level for a bigger challenge.` });
+        tips.push({ icon: 'trending-up', type: 'success', title: 'Dominant form lately', text: `You've won ${Math.round(winRate10 * 100)}% of your last ${last10.length} games. Consider stepping up to a higher level for a bigger challenge.` });
       } else if (winRate10 <= 0.30) {
-        tips.push({ icon: '📉', type: 'warning', title: 'Struggling lately', text: `Only ${Math.round(winRate10 * 100)}% win rate in your last ${last10.length} games. Playing against lower-rated opponents temporarily can help rebuild confidence.` });
+        tips.push({ icon: 'trending-down', type: 'warning', title: 'Struggling lately', text: `Only ${Math.round(winRate10 * 100)}% win rate in your last ${last10.length} games. Playing against lower-rated opponents temporarily can help rebuild confidence.` });
       }
     }
 
     // Short matches
     if (avgDuration > 0 && avgDuration < 15 * 60 * 1000) {
-      tips.push({ icon: '⏱', type: 'info', title: 'Matches ending quickly', text: 'Your recent games are finishing fast — this often signals a skill mismatch. Ask your queue master for more balanced pairings.' });
+      tips.push({ icon: 'timer', type: 'info', title: 'Matches ending quickly', text: 'Your recent games are finishing fast — this often signals a skill mismatch. Ask your queue master for more balanced pairings.' });
     }
 
     // Overall win rate
     if (player.matchesPlayed >= 10) {
       const overallRate = player.matchesPlayed > 0 ? player.wins / player.matchesPlayed : 0;
       if (overallRate >= 0.60) {
-        tips.push({ icon: '🏅', type: 'success', title: 'Strong overall record', text: `${Math.round(overallRate * 100)}% career win rate. You're a consistent performer at this level.` });
+        tips.push({ icon: 'award', type: 'success', title: 'Strong overall record', text: `${Math.round(overallRate * 100)}% career win rate. You're a consistent performer at this level.` });
       }
     }
 
     // ELO level tip
     const rating = player.rating;
-    if (rating >= 1850) tips.push({ icon: '👑', type: 'success', title: 'A-level player', text: 'You are among the top players. Focus on consistency and teaching others.' });
-    else if (rating >= 1550 && rating < 1700) tips.push({ icon: '💡', type: 'info', title: 'Approaching B+ level', text: 'Work on your deceptive shots and footwork to push into the next tier.' });
-    else if (rating < 1000) tips.push({ icon: '🌱', type: 'info', title: 'Building your game', text: 'Focus on basic footwork and net play. Consistency beats power at this stage.' });
+    if (rating >= 1850) tips.push({ icon: 'crown', type: 'success', title: 'A-level player', text: 'You are among the top players. Focus on consistency and teaching others.' });
+    else if (rating >= 1550 && rating < 1700) tips.push({ icon: 'lightbulb', type: 'info', title: 'Approaching B+ level', text: 'Work on your deceptive shots and footwork to push into the next tier.' });
+    else if (rating < 1000) tips.push({ icon: 'sprout', type: 'info', title: 'Building your game', text: 'Focus on basic footwork and net play. Consistency beats power at this stage.' });
 
     return tips;
   }

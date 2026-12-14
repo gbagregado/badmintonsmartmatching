@@ -46,6 +46,14 @@ const PlayerCloud = (() => {
     return data?.player_id || null;
   }
 
+  /** Is this phone still linked in the club? → { playerId } (null = not linked) or { error } if it couldn't check. */
+  async function checkLink(deviceId) {
+    if (!ready()) return { error: { message: 'No connection' } };
+    const { data, error } = await scoped(sb.from('player_devices').select('player_id').eq('device_id', deviceId)).maybeSingle();
+    if (error) return { error };
+    return { playerId: data?.player_id || null };
+  }
+
   // ── Feature detection ─────────────────────────────────────
   // Columns and functions from newer migrations may not exist yet. Callers
   // hide the feature instead of failing; each problem is logged once.
@@ -606,7 +614,7 @@ const PlayerCloud = (() => {
 
   return {
     init, ready, setClub, findClub,
-    getLinkedPlayerId,
+    getLinkedPlayerId, checkLink,
     submitJoinRequest, getMyRequest, setPlaysAs, setPlayProfile, playsAsForCloud,
     gameTypesForCloud, gamePriorityForCloud, playStyleForCloud,
     submitQueueRequest, getMyQueueRequest, submitLeaveRequest,

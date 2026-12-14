@@ -30,7 +30,8 @@ const PlayerApp = (() => {
   // ── Membership (006 — every part may be missing until the SQL is run) ──
   let membershipAvailable = false; // my_membership answered: we know if this phone is a member
   let membership  = null;          // { plan, starts_on, ends_on, active } — current, else the latest
-  let memberBadges = new Map();    // player_id → member_until, for the ⭐ next to names
+  const ic = (name, cls) => Icons.svg(name, cls);
+  let memberBadges = new Map();    // player_id → member_until, for the star next to names
   let memberOffer = null;          // the owner's offer for walk-ins (cleaned), or null
   let visitSummary = null;         // { sessions_attended, entrance_paid, member_price, games_played }
   let upcomingSessions = null;     // planned sessions (null = unavailable)
@@ -200,7 +201,7 @@ const PlayerApp = (() => {
   const memberUntil = () => (membership?.active ? membership.ends_on : null) || memberBadges.get(linkedId) || null;
 
   function memberStar(id) {
-    return memberBadges.has(id) ? '<span class="member-star" title="Member" aria-label="Member">⭐</span>' : '';
+    return memberBadges.has(id) ? `<span class="member-star" title="Member" aria-label="Member">${ic('star')}</span>` : '';
   }
   function nameHtml(id) { return esc(playerName(id)) + memberStar(id); }
   function teamHtml(ids) { return (ids || []).map(nameHtml).join(' &amp; '); }
@@ -229,14 +230,14 @@ const PlayerApp = (() => {
     requestAnimationFrame(() => {
       const card = document.getElementById('member-offer-card');
       if (card) card.scrollIntoView({ behavior: 'smooth', block: 'start' });
-      else Dialog.alert({ title: '⭐ Membership', message: 'Ask your queue master how to become a member of the club.' });
+      else Dialog.alert({ title: 'Membership', message: 'Ask your queue master how to become a member of the club.' });
     });
   }
 
   /** The owner's offer: headline, perks, plan prices, how to join. */
   function offerHtml(o) {
     return `
-      <div class="member-banner-title">⭐ ${esc(o.headline || 'Become a member')}</div>
+      <div class="member-banner-title">${ic('gift')} ${esc(o.headline || 'Become a member')}</div>
       ${o.perks.length ? `<ul class="member-perks">${o.perks.map(p => `<li>${esc(p)}</li>`).join('')}</ul>` : ''}
       ${o.plans.length ? `<div class="member-plans">${o.plans.map(p => `<span class="member-plan">${esc(p.name)}${
         p.price != null ? ` · <strong>${esc(Money.format(p.price, currency))}</strong>` : ''}</span>`).join('')}</div>` : ''}
@@ -245,7 +246,7 @@ const PlayerApp = (() => {
 
   function savingsHtml(pitch) {
     return `
-      <div class="member-banner-title">⭐ You paid ${esc(Money.format(pitch.paid, currency))} in entrance over the last 60 days (${pitch.visits} visits).</div>
+      <div class="member-banner-title">${ic('wallet')} You paid ${esc(Money.format(pitch.paid, currency))} in entrance over the last 60 days (${pitch.visits} visits).</div>
       <div class="member-banner-text">Members would have paid ${esc(Money.format(pitch.memberPrice, currency))}.</div>`;
   }
 
@@ -257,7 +258,7 @@ const PlayerApp = (() => {
     return `<div class="member-banner">
       ${pitch.type === 'savings' ? savingsHtml(pitch) : offerHtml(memberOffer)}
       <div class="member-banner-actions">
-        <button class="btn-member-cta" onclick="PlayerApp.openOffer()">⭐ See membership</button>
+        <button class="btn-member-cta" onclick="PlayerApp.openOffer()">${ic('star')} See membership</button>
         <button class="btn-member-later" onclick="PlayerApp.dismissOffer()">Not now</button>
       </div>
     </div>`;
@@ -270,8 +271,8 @@ const PlayerApp = (() => {
     if (!memberOffer && pitch?.type !== 'savings') return '';
     return `<div class="section-block member-offer-card" id="member-offer-card">
       ${memberOffer ? offerHtml(memberOffer)
-        : '<div class="member-banner-title">⭐ Become a member</div><div class="member-how">Ask your queue master how to join.</div>'}
-      ${pitch?.type === 'savings' ? `<div class="member-savings">💡 Over the last 60 days you paid ${esc(Money.format(pitch.paid, currency))} in entrance for ${pitch.visits} visits — members would have paid ${esc(Money.format(pitch.memberPrice, currency))}.</div>` : ''}
+        : `<div class="member-banner-title">${ic('star')} Become a member</div><div class="member-how">Ask your queue master how to join.</div>`}
+      ${pitch?.type === 'savings' ? `<div class="member-savings">${ic('lightbulb')} Over the last 60 days you paid ${esc(Money.format(pitch.paid, currency))} in entrance for ${pitch.visits} visits — members would have paid ${esc(Money.format(pitch.memberPrice, currency))}.</div>` : ''}
     </div>`;
   }
 
@@ -359,7 +360,7 @@ const PlayerApp = (() => {
     // database has accounts; otherwise straight to the profile as before.
     if (!profile) {
       if (!localStorage.getItem(ACCOUNT_KEY) && await PlayerCloud.accountsSupported()) return showWelcome();
-      showScreen('screen-setup');
+      openSetup();
       return;
     }
     if (!club) return showClubScreen();
@@ -369,6 +370,12 @@ const PlayerApp = (() => {
   /** Open the current club: linked → main screen; otherwise register / wait for approval. */
   async function enterClub() {
     sessionStorage.removeItem(SIGNED_IN_FLAG);
+    // A saved link can be stale: the queue master may have removed the player
+    // (or replaced the whole list, e.g. with demo data). Check it.
+    if (linkedId && PlayerCloud.ready()) {
+      const { playerId, error } = await PlayerCloud.checkLink(deviceId);
+      if (!error && playerId !== linkedId) setLink(playerId);
+    }
     // Try to resolve link from cloud
     if (!linkedId && PlayerCloud.ready()) {
       linkedId = await PlayerCloud.getLinkedPlayerId(deviceId);
@@ -377,6 +384,8 @@ const PlayerApp = (() => {
 
     if (!linkedId && PlayerCloud.ready()) {
       let req = await PlayerCloud.getMyRequest(deviceId);
+      // Approved before, but that player was since removed: ask to join again
+      if (req && req.status === 'approved' && !req.player_id) req = null;
       if (!req) {
         // First visit to this club with an existing profile: ask to join it
         const { data, error } = await PlayerCloud.submitJoinRequest(deviceId, profile);
@@ -390,7 +399,7 @@ const PlayerApp = (() => {
         return;
       }
       if (req && req.status === 'rejected') {
-        showPending('\u274c Your request was declined. Please ask the queue master.');
+        showPending('Your request was declined. Please ask the queue master.');
         return;
       }
       if (req && req.status === 'approved' && req.player_id) {
@@ -403,6 +412,31 @@ const PlayerApp = (() => {
     bindNav();
     showScreen('screen-main');
     switchTab('queue');
+  }
+
+  /** Save (or clear, with null) this phone's player in the current club. */
+  function setLink(playerId) {
+    linkedId = playerId || null;
+    if (linkedId) localStorage.setItem(linkKey(), linkedId);
+    else {
+      localStorage.removeItem(linkKey());
+      localStorage.removeItem(`bqm-play-synced:${club.id}`);
+    }
+  }
+
+  /** A request was refused: if the player no longer exists in the club, register again. → true if handled. */
+  async function recoverLostLink() {
+    const { playerId, error } = await PlayerCloud.checkLink(deviceId);
+    if (error || playerId === linkedId) return false;
+    setLink(playerId);
+    if (playerId) { await loadAllData(); renderQueueTab(); return true; }
+    await Dialog.alert({
+      title: 'Please join the club again',
+      message: 'The queue master removed or reset the player list, so this phone is no longer linked to a player. '
+        + 'Your details will be sent again for approval.',
+    });
+    await enterClub();
+    return true;
   }
 
   // ── Player accounts ───────────────────────────────────────
@@ -452,7 +486,7 @@ const PlayerApp = (() => {
         if (pwErr) return fail(pwErr);
         fail('');
         pendingAccount = { login, password };
-        showScreen('screen-setup'); // the account is created when the profile is saved
+        openSetup(); // the account is created when the profile is saved
         return;
       }
 
@@ -542,7 +576,7 @@ const PlayerApp = (() => {
   function buildAccountBanner() {
     if (!accountsAvailable || accountLogin() || !profile || localStorage.getItem(ACCOUNT_NUDGE_KEY)) return '';
     return `<div class="account-banner">
-      🔐 Create an account so you can sign in on another phone and keep your history.
+      ${ic('key')} Create an account so you can sign in on another phone and keep your history.
       <div class="member-banner-actions">
         <button class="btn-account-cta" onclick="PlayerApp.openAccountCard()">Create account</button>
         <button class="btn-member-later" onclick="PlayerApp.dismissAccountNudge()">Not now</button>
@@ -554,7 +588,7 @@ const PlayerApp = (() => {
     const login = accountLogin();
     if (login) {
       return `<div class="section-block">
-        <h4>🔐 Account</h4>
+        <h4>${ic('key')} Account</h4>
         <div class="profile-row"><span>Signed in as</span><span><strong>${esc(login)}</strong></span></div>
         <p class="profile-note">Forgot your password? Ask your queue master to reset it.</p>
         <button class="btn-outline-sm" onclick="PlayerApp.signOut()">Sign out of this phone</button>
@@ -562,7 +596,7 @@ const PlayerApp = (() => {
     }
     if (!accountsAvailable) return '';
     return `<div class="section-block account-card" id="account-card">
-      <h4>🔐 Create an account</h4>
+      <h4>${ic('key')} Create an account</h4>
       <p class="profile-note">Sign in on another phone and keep your clubs and history.</p>
       <div class="form-group">
         <label for="acct-login">Login ID</label>
@@ -675,8 +709,8 @@ const PlayerApp = (() => {
     const mine = myRsvps.get(s.id);
     const mineHtml = !mine ? ''
       : mine.status === 'waitlist'
-        ? `<span class="rsvp-mine waitlist">⏳ Waitlist #${max ? Math.max(1, mine.list_position - max) : mine.list_position}</span>`
-        : `<span class="rsvp-mine">✅ You're going</span>`;
+        ? `<span class="rsvp-mine waitlist status-ic">${ic('hourglass')} Waitlist #${max ? Math.max(1, mine.list_position - max) : mine.list_position}</span>`
+        : `<span class="rsvp-mine status-ic">${ic('circle-check')} You're going</span>`;
     const busy = rsvpBusy.has(s.id) ? 'disabled' : '';
     let button = '';
     if (linkedId && rsvpAvailable && id) {
@@ -686,15 +720,15 @@ const PlayerApp = (() => {
           ? `<button class="btn-rsvp waitlist" ${busy} onclick="PlayerApp.rsvp('${id}')">Join waitlist</button>`
           : `<button class="btn-rsvp" ${busy} onclick="PlayerApp.rsvp('${id}')">I'm going</button>`;
     }
-    const person = r => `<li>${esc(r.name)}${r.is_member ? '<span class="member-star" title="Member" aria-label="Member">⭐</span>' : ''}</li>`;
+    const person = r => `<li>${esc(r.name)}${r.is_member ? `<span class="member-star" title="Member" aria-label="Member">${ic('star')}</span>` : ''}</li>`;
     const open = rsvpOpen.has(s.id);
     return `
       <div class="rsvp-line">
-        <span class="rsvp-count">👥 ${esc(count)}</span>
+        <span class="rsvp-count status-ic">${ic('users')} ${esc(count)}</span>
         ${mineHtml}
         ${button}
       </div>
-      ${s.members_first ? '<div class="rsvp-note">⭐ Members get first spots</div>' : ''}
+      ${s.members_first ? `<div class="rsvp-note">${ic('star')} Members get first spots</div>` : ''}
       ${list.length && id ? `<button class="btn-rsvp-who" onclick="PlayerApp.toggleRsvpList('${id}')">${open ? "Hide who's going" : "Who's going"}</button>` : ''}
       ${open && list.length ? `<div class="rsvp-who">
         ${going.length ? `<div class="rsvp-who-title">Going</div><ol>${going.map(person).join('')}</ol>` : ''}
@@ -907,7 +941,7 @@ const PlayerApp = (() => {
       } else if (row.status === 'rejected') {
         reqSub?.unsubscribe?.();
         clearInterval(_pollTimer);
-        showPending('\u274c Your request was declined. Please ask the queue master.');
+        showPending('Your request was declined. Please ask the queue master.');
       }
     });
     // Polling fallback every 5s in case Realtime filter doesn\'t fire
@@ -925,7 +959,7 @@ const PlayerApp = (() => {
       } else if (req?.status === 'rejected') {
         reqSub?.unsubscribe?.();
         clearInterval(_pollTimer);
-        showPending('\u274c Your request was declined. Please ask the queue master.');
+        showPending('Your request was declined. Please ask the queue master.');
       }
     }, 5000);
   }
@@ -961,7 +995,7 @@ const PlayerApp = (() => {
   // ── Profile Setup ─────────────────────────────────────────
   // Level: three friendly ways (letters / category / quiz). The queue master
   // confirms it after approval, and from then on it is theirs.
-  let levelState = { mode: null, category: null, quiz: [], quizShown: false, quizAccepted: null };
+  let levelState = { mode: null, category: null, quiz: [], quizIndex: 0, quizShown: false, quizAccepted: null };
 
   function renderLevelChooser() {
     document.querySelectorAll('.level-mode-btn').forEach(b => {
@@ -974,16 +1008,22 @@ const PlayerApp = (() => {
     }
     if (levelState.mode === 'category') renderLevelCategories();
     if (levelState.mode === 'quiz') renderLevelQuiz();
+    syncChoices();
   }
 
   function renderLevelCategories() {
     const el = document.getElementById('level-categories');
     if (!el) return;
     const picked = levelState.category;
+    const catIcon = { beginner: 'sprout', intermediate: 'zap', advanced: 'crown' };
     el.innerHTML = Levels.CATEGORIES.map(c => `
       <button type="button" class="level-card ${picked === c.id ? 'selected' : ''}" data-cat="${esc(c.id)}" aria-pressed="${picked === c.id}">
-        <span class="level-card-title">${picked === c.id ? '✓ ' : ''}${esc(c.label)}</span>
-        <span class="level-card-desc">${esc(c.description)}</span>
+        <span class="choice-ic">${ic(catIcon[c.id] || 'shuttle')}</span>
+        <span class="choice-text">
+          <span class="level-card-title">${esc(c.label)}</span>
+          <span class="level-card-desc">${esc(c.description)}</span>
+        </span>
+        ${picked === c.id ? `<span class="choice-tick">${ic('check')}</span>` : ''}
       </button>`).join('') + (picked
       ? `<div class="level-pick-note">You'll start at <strong>${esc(Levels.describe(Levels.fromCategory(picked)))}</strong>. Your queue master fine-tunes it after watching you play.</div>`
       : '');
@@ -995,7 +1035,7 @@ const PlayerApp = (() => {
     const s = levelState;
     if (s.quizAccepted) {
       el.innerHTML = `<div class="quiz-result accepted">
-        <div>✓ Using <strong>${esc(Levels.describe(s.quizAccepted))}</strong></div>
+        <div>${ic('circle-check')} Using <strong>${esc(Levels.describe(s.quizAccepted))}</strong></div>
         <button type="button" class="btn-outline-sm" data-quiz-action="redo">Retake the quiz</button>
       </div>`;
       return;
@@ -1003,30 +1043,36 @@ const PlayerApp = (() => {
     if (s.quizShown) {
       const level = Levels.fromQuiz(s.quiz);
       const cat = Levels.categoryOf(level);
-      el.innerHTML = `<div class="quiz-result">
-        <div class="quiz-result-label">Suggested level</div>
+      el.innerHTML = `<div class="quiz-result pop-in">
+        <div class="quiz-result-art">${ic('trophy')}</div>
+        <div class="quiz-result-label">Your suggested level</div>
         <div class="quiz-result-level">${esc(Levels.describe(level))}</div>
         ${cat ? `<div class="quiz-result-desc">${esc(cat.description)}</div>` : ''}
         <div class="quiz-result-note">Just a starting point — your queue master confirms it after you play.</div>
         <div class="quiz-result-actions">
-          <button type="button" class="btn-outline-sm" data-quiz-action="back">← Change my answers</button>
-          <button type="button" class="btn-quiz" data-quiz-action="accept">✓ Use this level</button>
+          <button type="button" class="btn-outline-sm" data-quiz-action="back">Change my answers</button>
+          <button type="button" class="btn-quiz" data-quiz-action="accept">${ic('check')} Use this level</button>
         </div>
       </div>`;
       return;
     }
-    const answered = Levels.QUIZ.filter((_, i) => Number.isInteger(s.quiz[i])).length;
-    el.innerHTML = Levels.QUIZ.map((q, i) => `
-      <div class="quiz-q">
-        <div class="quiz-question">${i + 1}. ${esc(q.question)}</div>
+    // One question at a time
+    const n = Levels.QUIZ.length;
+    const i = Math.min(Math.max(0, s.quizIndex || 0), n - 1);
+    const q = Levels.QUIZ[i];
+    el.innerHTML = `
+      <div class="quiz-q slide-in">
+        <div class="quiz-progress">
+          ${Levels.QUIZ.map((_, k) => `<span class="quiz-dot ${k < i ? 'done' : k === i ? 'now' : ''}"></span>`).join('')}
+          <span class="quiz-count">${i + 1} of ${n}</span>
+        </div>
+        <div class="quiz-question">${esc(q.question)}</div>
         <div class="quiz-answers">
           ${q.answers.map((a, j) => `<button type="button" class="quiz-answer ${s.quiz[i] === j ? 'selected' : ''}"
              data-q="${i}" data-a="${j}" aria-pressed="${s.quiz[i] === j}">${esc(a)}</button>`).join('')}
         </div>
-      </div>`).join('') + `
-      <button type="button" class="btn-quiz" data-quiz-action="show" ${answered === Levels.QUIZ.length ? '' : 'disabled'}>
-        See my suggested level → <span class="quiz-count">${answered}/${Levels.QUIZ.length}</span>
-      </button>`;
+        ${i > 0 ? `<button type="button" class="btn-link" data-quiz-action="prev">${ic('arrow-left')} Previous question</button>` : ''}
+      </div>`;
   }
 
   /** { level, source } from the chooser, or null if not finished. */
@@ -1052,12 +1098,12 @@ const PlayerApp = (() => {
       const lvl = playerData?.skill_level || profile?.skillLevel;
       ro.innerHTML = linked
         ? `<div class="level-readonly-value">${esc(Levels.describe(lvl))}</div>
-           <div class="level-readonly-note">🔒 Set by your queue master — ask them to change it.</div>`
+           <div class="level-readonly-note">${ic('lock')} Set by your queue master — ask them to change it.</div>`
         : '';
     }
     if (linked || !profile) return;
     const lvl = profile.skillLevel;
-    levelState = { mode: null, category: null, quiz: [], quizShown: false, quizAccepted: null };
+    levelState = { mode: null, category: null, quiz: [], quizIndex: 0, quizShown: false, quizAccepted: null };
     if (profile.levelSource === 'category' && Levels.categoryOf(lvl)) {
       levelState.mode = 'category';
       levelState.category = Levels.categoryOf(lvl).id;
@@ -1073,8 +1119,121 @@ const PlayerApp = (() => {
   }
 
   function syncGamePriorityRow() {
+    const both = document.getElementById('setup-game-types')?.value === 'both';
     const row = document.getElementById('game-priority-row');
-    if (row) row.hidden = document.getElementById('setup-game-types')?.value !== 'both';
+    if (row) row.hidden = !both;
+    const next = document.getElementById('ob-games-next');
+    if (next) next.hidden = !both;
+  }
+
+  /** Card / chip buttons (data-field, data-value) show which value their hidden input holds. */
+  function syncChoices() {
+    document.querySelectorAll('#screen-setup [data-field]').forEach(b => {
+      const on = document.getElementById(b.dataset.field)?.value === b.dataset.value;
+      b.classList.toggle('selected', on);
+      b.setAttribute('aria-pressed', String(on));
+    });
+  }
+
+  // ── Onboarding: one question per page ─────────────────────
+  const OB_STEPS = ['name', 'level', 'side', 'games', 'vibe', 'extras'];
+  const ob = { index: 0, editing: false, timer: null };
+
+  /** Show the profile pages from the start. editing: change an existing profile. */
+  function openSetup(editing = false) {
+    ob.editing = !!editing;
+    ob.index = 0;
+    if (!editing) {
+      document.getElementById('setup-form')?.reset();
+      for (const id of ['setup-plays-as', 'setup-game-types', 'setup-game-priority', 'setup-play-style', 'setup-level']) {
+        const el = document.getElementById(id);
+        if (el) el.value = '';
+      }
+      const wr = document.getElementById('weight-row');
+      if (wr) wr.style.display = 'none';
+      levelState = { mode: null, category: null, quiz: [], quizIndex: 0, quizShown: false, quizAccepted: null };
+      prefillLevel();
+      renderLevelChooser();
+      syncGamePriorityRow();
+    }
+    const save = document.getElementById('ob-save');
+    if (save) save.hidden = !editing;
+    const finish = document.querySelector('#ob-finish span');
+    if (finish) finish.textContent = editing ? 'Save my profile' : "Let's play!";
+    showScreen('screen-setup');
+    showStep(0, 0);
+  }
+
+  function showStep(index, dir = 1) {
+    clearTimeout(ob.timer);
+    ob.index = Math.max(0, Math.min(OB_STEPS.length - 1, index));
+    document.querySelectorAll('#screen-setup .ob-step').forEach(sec => {
+      const on = sec.dataset.step === OB_STEPS[ob.index];
+      sec.classList.toggle('active', on);
+      sec.classList.remove('from-left', 'from-right');
+      if (on && dir) { void sec.offsetWidth; sec.classList.add(dir > 0 ? 'from-right' : 'from-left'); }
+    });
+    const fill = document.getElementById('ob-progress-fill');
+    if (fill) fill.style.width = `${((ob.index + 1) / OB_STEPS.length) * 100}%`;
+    const count = document.getElementById('ob-count');
+    if (count) count.textContent = `${ob.index + 1}/${OB_STEPS.length}`;
+    const back = document.getElementById('ob-back');
+    if (back) back.style.visibility = (ob.index > 0 || ob.editing) ? 'visible' : 'hidden';
+    const hello = document.getElementById('ob-hello');
+    const first = (document.getElementById('setup-name')?.value || '').trim().split(/\s+/)[0];
+    if (hello) hello.textContent = first ? `Nice to meet you, ${first}!` : 'Nice to meet you!';
+    document.getElementById('screen-setup')?.scrollTo?.({ top: 0 });
+    if (OB_STEPS[ob.index] === 'name' && !ob.editing) {
+      setTimeout(() => document.getElementById('setup-name')?.focus(), 250);
+    }
+  }
+
+  /** Can the current page be left forward? Shows why not. */
+  async function stepReady() {
+    const step = OB_STEPS[ob.index];
+    if (step === 'name' && !document.getElementById('setup-name').value.trim()) {
+      const input = document.getElementById('setup-name');
+      input.classList.remove('shake'); void input.offsetWidth; input.classList.add('shake');
+      input.focus();
+      return false;
+    }
+    if (step === 'level' && !linkedId && !chosenLevel()) {
+      await Dialog.alert({
+        title: 'Your level',
+        message: levelState.mode === 'quiz'
+          ? 'Answer the questions and tap "Use this level" — or pick another way.'
+          : levelState.mode === 'category'
+            ? 'Tap the category that sounds most like you.'
+            : levelState.mode === 'letters'
+              ? 'Tap your letter level.'
+              : 'Pick one of the three ways. There are no wrong answers — your queue master confirms it.',
+      });
+      return false;
+    }
+    return true;
+  }
+
+  async function nextStep() {
+    if (!(await stepReady())) return;
+    if (ob.index >= OB_STEPS.length - 1) {
+      document.getElementById('setup-form')?.requestSubmit();
+      return;
+    }
+    showStep(ob.index + 1, 1);
+  }
+
+  function prevStep() {
+    if (ob.index > 0) return showStep(ob.index - 1, -1);
+    if (ob.editing) { showScreen('screen-main'); switchTab('profile'); }
+  }
+
+  function updateAvatarPreview() {
+    const av = document.getElementById('ob-avatar');
+    if (!av) return;
+    const name = (document.getElementById('setup-name')?.value || '').trim();
+    const initials = name.split(/\s+/).filter(Boolean).slice(0, 2).map(w => w[0].toUpperCase()).join('');
+    if (initials) { av.textContent = initials; av.classList.add('has-name'); }
+    else { av.innerHTML = ic('user'); av.classList.remove('has-name'); }
   }
 
   function bindSetupForm() {
@@ -1086,31 +1245,93 @@ const PlayerApp = (() => {
       });
     }
 
-    document.getElementById('setup-game-types')?.addEventListener('change', syncGamePriorityRow);
+    const form = document.getElementById('setup-form');
+    const setupScreen = document.getElementById('screen-setup');
+
+    // Navigation
+    document.getElementById('ob-back')?.addEventListener('click', prevStep);
+    document.getElementById('ob-save')?.addEventListener('click', async () => {
+      if (!document.getElementById('setup-name').value.trim()) { showStep(0, -1); return stepReady(); }
+      form?.requestSubmit();
+    });
+    document.getElementById('setup-name')?.addEventListener('input', updateAvatarPreview);
+
+    setupScreen?.addEventListener('click', e => {
+      const t = e.target.closest('button');
+      if (!t || !setupScreen.contains(t)) return;
+      if (t.hasAttribute('data-ob-next')) { nextStep(); return; }
+      if (t.dataset.obSkip) {
+        const input = document.getElementById(t.dataset.obSkip);
+        if (input) input.value = '';
+        if (t.dataset.obSkip === 'setup-game-types') {
+          const pr = document.getElementById('setup-game-priority');
+          if (pr) pr.value = '';
+        }
+        syncChoices();
+        syncGamePriorityRow();
+        showStep(ob.index + 1, 1);
+        return;
+      }
+      if (t.dataset.field) {
+        const input = document.getElementById(t.dataset.field);
+        if (input) input.value = t.dataset.value;
+        syncChoices();
+        if (t.dataset.field === 'setup-game-types') syncGamePriorityRow();
+        if (t.hasAttribute('data-advance')) {
+          clearTimeout(ob.timer);
+          ob.timer = setTimeout(() => showStep(ob.index + 1, 1), 380);
+        }
+      }
+    });
 
     document.getElementById('level-group')?.addEventListener('click', e => {
       const t = e.target.closest('button');
       if (!t) return;
       const s = levelState;
-      if (t.dataset.mode) { s.mode = t.dataset.mode; renderLevelChooser(); return; }
+      if (t.dataset.mode) {
+        s.mode = t.dataset.mode;
+        if (s.mode === 'quiz' && !s.quizAccepted && !s.quizShown) s.quizIndex = 0;
+        renderLevelChooser();
+        return;
+      }
       if (t.dataset.cat) { s.category = t.dataset.cat; renderLevelCategories(); return; }
       if (t.dataset.q != null && t.dataset.a != null) {
-        s.quiz[Number(t.dataset.q)] = Number(t.dataset.a);
+        const qi = Number(t.dataset.q);
+        s.quiz[qi] = Number(t.dataset.a);
         renderLevelQuiz();
+        clearTimeout(ob.timer);
+        ob.timer = setTimeout(() => {
+          const unanswered = Levels.QUIZ.findIndex((_, k) => !Number.isInteger(s.quiz[k]));
+          if (qi < Levels.QUIZ.length - 1) s.quizIndex = qi + 1;
+          else if (unanswered >= 0) s.quizIndex = unanswered;
+          else s.quizShown = true;
+          renderLevelQuiz();
+        }, 320);
         return;
       }
       const act = t.dataset.quizAction;
       if (!act) return;
-      if (act === 'show') s.quizShown = true;
-      if (act === 'back') s.quizShown = false;
+      if (act === 'prev') s.quizIndex = Math.max(0, (s.quizIndex || 0) - 1);
+      if (act === 'back') { s.quizShown = false; s.quizIndex = 0; }
       if (act === 'accept') s.quizAccepted = Levels.fromQuiz(s.quiz);
-      if (act === 'redo') { s.quizAccepted = null; s.quizShown = false; }
+      if (act === 'redo') { s.quizAccepted = null; s.quizShown = false; s.quizIndex = 0; s.quiz = []; }
       renderLevelQuiz();
+      if (act === 'accept') { clearTimeout(ob.timer); ob.timer = setTimeout(() => showStep(ob.index + 1, 1), 500); }
     });
     renderLevelChooser();
 
-    document.getElementById('setup-form')?.addEventListener('submit', async e => {
+    // Enter (or the phone's "next" key) moves on instead of submitting early
+    form?.addEventListener('keydown', e => {
+      if (e.key === 'Enter' && e.target.tagName === 'INPUT' && ob.index < OB_STEPS.length - 1) {
+        e.preventDefault();
+        nextStep();
+      }
+    });
+
+    form?.addEventListener('submit', async e => {
       e.preventDefault();
+      // Saving from the top bar while editing skips the remaining pages
+      if (!document.getElementById('setup-name').value.trim()) { showStep(0, -1); return; }
       const weightInput = document.getElementById('setup-weight');
       const weightKg = weightInput?.value ? parseFloat(weightInput.value) : null;
       const displayName = document.getElementById('setup-name').value.trim();
@@ -1122,6 +1343,7 @@ const PlayerApp = (() => {
         ? { level: qmLevel, source: profile?.levelSource || 'letters' }
         : chosenLevel();
       if (!level?.level) {
+        showStep(OB_STEPS.indexOf('level'), -1);
         return Dialog.alert({
           title: 'Your level',
           message: levelState.mode === 'quiz'
@@ -1141,7 +1363,8 @@ const PlayerApp = (() => {
         weightKg,
         skillLevel:  level.level,
         levelSource: level.source,
-        playStyle:   document.getElementById('setup-play-style').value || null,
+        playStyle:   ['friendly', 'competitive'].includes(document.getElementById('setup-play-style').value)
+          ? document.getElementById('setup-play-style').value : null,
       };
       // Games: one type, all-rounder (null, with an optional priority) or not answered (no key)
       const games = document.getElementById('setup-game-types').value;
@@ -1253,7 +1476,7 @@ const PlayerApp = (() => {
       const courtLabel = m.court_id ? m.court_id.replace('court-', 'Court ') : 'Court';
       return `<div class="court-card ${hasMe ? 'my-court' : ''}">
         <div class="court-header">
-          <span class="court-label">🟢 ${esc(courtLabel)}</span>
+          <span class="court-label status-ic">${ic('activity')} ${esc(courtLabel)}</span>
           <span class="court-time">${elapsed}</span>
         </div>
         <div class="court-teams">
@@ -1316,7 +1539,7 @@ const PlayerApp = (() => {
     const balance = playerData?.balance ?? 0;
     const balanceHtml = linkedId ? `
       <div class="shuttle-balance ${balance > 0 ? 'balance-owed' : 'balance-clear'}">
-        <span class="balance-icon">${balance > 0 ? '🏸' : '✅'}</span>
+        <span class="balance-icon">${balance > 0 ? ic('wallet') : ic('circle-check')}</span>
         <span class="balance-label">Shuttle Balance</span>
         <span class="balance-amount">${balance > 0 ? `${Money.format(balance, currency)} owed` : 'All clear'}</span>
       </div>` : '';
@@ -1329,11 +1552,11 @@ const PlayerApp = (() => {
       const tA = (req.team_a || []).map(id => allPlayers.find(p => p.id === id)?.name || '?').join(' & ');
       const tB = (req.team_b || []).map(id => allPlayers.find(p => p.id === id)?.name || '?').join(' & ');
       return `<div class="invite-banner">
-        <div class="invite-banner-title">🎯 Set Request from <strong>${esc(requester?.name || '?')}</strong></div>
+        <div class="invite-banner-title">${ic('target')} Set request from <strong>${esc(requester?.name || '?')}</strong></div>
         <div class="invite-banner-teams">${esc(tA)} <span style="opacity:.6">vs</span> ${esc(tB)}</div>
         <div class="invite-banner-actions">
-          <button class="btn-invite-accept" onclick="PlayerApp.respondToInvite('${uid(inv.id)}', true)">✓ Accept</button>
-          <button class="btn-invite-decline" onclick="PlayerApp.respondToInvite('${uid(inv.id)}', false)">✕ Decline</button>
+          <button class="btn-invite-accept" onclick="PlayerApp.respondToInvite('${uid(inv.id)}', true)">${ic('check')} Accept</button>
+          <button class="btn-invite-decline" onclick="PlayerApp.respondToInvite('${uid(inv.id)}', false)">${ic('x')} Decline</button>
         </div>
       </div>`;
     }).join('');
@@ -1348,12 +1571,12 @@ const PlayerApp = (() => {
       const tA = (myMatchRequest.team_a || []).map(id => allPlayers.find(p => p.id === id)?.name || '?').join(' & ');
       const tB = (myMatchRequest.team_b || []).map(id => allPlayers.find(p => p.id === id)?.name || '?').join(' & ');
       myReqHtml = `<div class="my-set-request">
-        <div class="set-req-title">🎯 Your Set Request</div>
+        <div class="set-req-title">${ic('target')} Your set request</div>
         <div class="set-req-teams"><strong>${esc(tA)}</strong> <span class="vs-sep">vs</span> <strong>${esc(tB)}</strong></div>
         <div class="set-req-status">${
-          declined.length ? `❌ Declined — one player declined` :
-          allAccepted ? '✅ All accepted — waiting for queue master' :
-          `⏳ Waiting for accepts (${acceptedCount}/${invites.length})`
+          declined.length ? `${ic('circle-x')} Declined — one player declined` :
+          allAccepted ? `${ic('circle-check')} All accepted — waiting for queue master` :
+          `${ic('hourglass')} Waiting for accepts (${acceptedCount}/${invites.length})`
         }</div>
         <button class="btn-cancel-req" onclick="PlayerApp.cancelMyMatchRequest()">Cancel Request</button>
       </div>`;
@@ -1363,25 +1586,25 @@ const PlayerApp = (() => {
     const membersOnlyBlocked = !!openSession?.members_only && isWalkIn();
     const joinButtonsHtml = membersOnlyBlocked
       ? `<div class="members-only-notice">
-          <div class="members-only-title">⭐ ${esc(openSession.name || 'This session')} is for members only</div>
+          <div class="members-only-title">${ic('star')} ${esc(openSession.name || 'This session')} is for members only</div>
           <div class="members-only-text">Joining the queue from the app is for members during this session. The queue master can still add you.</div>
           <div class="action-btn-row">
-            <button class="btn-action btn-join" disabled>✋ Join Queue</button>
-            <button class="btn-action btn-set" onclick="PlayerApp.openSetRequestModal()">🎯 Request a Set</button>
+            <button class="btn-action btn-join" disabled>${ic('hand')} Join queue</button>
+            <button class="btn-action btn-set" onclick="PlayerApp.openSetRequestModal()">${ic('target')} Request a set</button>
           </div>
-          <button class="btn-member-cta" onclick="PlayerApp.openOffer()">⭐ See membership</button>
+          <button class="btn-member-cta" onclick="PlayerApp.openOffer()">${ic('star')} See membership</button>
         </div>`
       : `<div class="action-btn-row">
-          <button class="btn-action btn-join" onclick="PlayerApp.requestJoinQueue()">✋ Join Queue</button>
-          <button class="btn-action btn-set" onclick="PlayerApp.openSetRequestModal()">🎯 Request a Set</button>
+          <button class="btn-action btn-join" onclick="PlayerApp.requestJoinQueue()">${ic('hand')} Join queue</button>
+          <button class="btn-action btn-set" onclick="PlayerApp.openSetRequestModal()">${ic('target')} Request a set</button>
         </div>`;
 
     // A session is on and I'm not in it yet (QR scan or opening the app): one tap to join
     const sessionOnHtml = linkedId && openSession && !inQueue && !inMatch && !pendingQueueReq && !myMatchRequest && !membersOnlyBlocked
       ? `<div class="session-on-card">
-          <div class="session-on-title">🏸 ${esc(openSession.name || 'Open play')} is on</div>
+          <div class="session-on-title">${ic('shuttle')} ${esc(openSession.name || 'Open play')} is on</div>
           <div class="session-on-text">${openedByQr ? 'Welcome! ' : ''}Ask the queue master to put you in the queue.</div>
-          <button class="btn-action btn-join" onclick="PlayerApp.requestJoinQueue()">✋ Join the queue</button>
+          <button class="btn-action btn-join" onclick="PlayerApp.requestJoinQueue()">${ic('hand')} Join the queue</button>
         </div>`
       : '';
 
@@ -1393,12 +1616,12 @@ const PlayerApp = (() => {
         ${buildAccountBanner() || buildMemberBanner()}
         ${inMatch ? `
           <div class="status-banner playing">
-            🎾 You are currently playing!
+            ${ic('activity')} You are currently playing!
           </div>` : inQueue ? `
           <div class="status-banner in-queue">
             <div class="queue-position-big">#${myPos + 1}</div>
             <div class="queue-status-label">Your position in queue</div>
-            <div class="queue-wait-est">⏱ Est. wait: <strong>~${waitStr}</strong></div>
+            <div class="queue-wait-est">${ic('timer')} Est. wait: <strong>~${waitStr}</strong></div>
           </div>` : `
           <div class="status-banner idle">
             Not in queue
@@ -1420,11 +1643,11 @@ const PlayerApp = (() => {
 
         <div class="action-row">
           ${pendingQueueReq
-            ? `<div class="pending-queue-notice">⏳ Queue request sent — waiting for queue master…</div>`
+            ? `<div class="pending-queue-notice">${ic('hourglass')} Queue request sent — waiting for queue master…</div>`
             : !inQueue && !inMatch && !myMatchRequest
               ? joinButtonsHtml
               : inQueue
-                ? `<button class="btn-action btn-leave" onclick="PlayerApp.requestLeaveQueue()">🚪 Request to Leave Queue</button>`
+                ? `<button class="btn-action btn-leave" onclick="PlayerApp.requestLeaveQueue()">${ic('log-out')} Request to leave queue</button>`
                 : ''}
         </div>
 
@@ -1464,7 +1687,7 @@ const PlayerApp = (() => {
           <div class="session-title">${esc(s.title)}</div>
           <div class="session-tags">
             ${showKind ? `<span class="session-kind">${esc(kindLabel)}</span>` : ''}
-            ${s.members_only ? '<span class="session-members">⭐ Members only</span>' : ''}
+            ${s.members_only ? `<span class="session-members">${ic('star')} Members only</span>` : ''}
           </div>
           <div class="session-price">${esc(price)}</div>
           ${s.members_only && walkIn
@@ -1474,7 +1697,7 @@ const PlayerApp = (() => {
       </div>`;
     }).join('');
     return `<div class="section-block">
-      <h4>📅 Upcoming sessions</h4>
+      <h4>${ic('calendar')} Upcoming sessions</h4>
       ${rows}
     </div>`;
   }
@@ -1493,7 +1716,7 @@ const PlayerApp = (() => {
     const upcoming = queueRows.slice(0, Math.min(myPos + 4, queueRows.length))
       .map(r => allPlayers.find(x => x.id === r.player_id)?.name || '?');
     return `<div class="upcoming-preview">
-      <div class="upcoming-label">🔮 Upcoming match</div>
+      <div class="upcoming-label">${ic('sparkles')} Upcoming match</div>
       <div class="upcoming-players">Based on queue position, you may play with: <strong>${esc(upcoming.join(', '))}</strong></div>
       <div class="upcoming-note">Actual match decided by queue master</div>
     </div>`;
@@ -1533,7 +1756,7 @@ const PlayerApp = (() => {
         <span class="set-player-avatar">${esc(p.name.charAt(0).toUpperCase())}</span>
         <span class="set-player-name">${esc(p.name)}${memberStar(p.id)}</span>
         <span class="set-player-level">${esc(p.skill_level || '?')}</span>
-        ${sel ? '<span class="set-player-check">✓</span>' : ''}
+        ${sel ? `<span class="set-player-check">${ic('check')}</span>` : ''}
       </div>`;
     };
 
@@ -1589,13 +1812,13 @@ const PlayerApp = (() => {
         <div class="set-fairness-preview">${flagsHtml}</div>
         <div class="set-modal-actions">
           <button class="btn-modal-cancel" onclick="PlayerApp._setBackStep()">← Back</button>
-          <button class="btn-modal-submit" onclick="PlayerApp._submitSetRequest()">📨 Send Invites</button>
+          <button class="btn-modal-submit" onclick="PlayerApp._submitSetRequest()">${ic('send')} Send invites</button>
         </div>`;
     }
 
     existing.innerHTML = `
       <div class="set-modal">
-        <div class="set-modal-header">🎯 Request a Set</div>
+        <div class="set-modal-header">${ic('target')} Request a set</div>
         ${content}
       </div>`;
   }
@@ -1625,7 +1848,7 @@ const PlayerApp = (() => {
     const { data, error } = await PlayerCloud.createMatchRequest(linkedId, deviceId, teamA, teamB, deviceMap);
     if (error) {
       toast('Failed to send invites: ' + (error.message || JSON.stringify(error)));
-      if (btn) { btn.disabled = false; btn.textContent = '📨 Send Invites'; }
+      if (btn) { btn.disabled = false; btn.innerHTML = `${ic('send')} Send invites`; }
       return;
     }
     myMatchRequest = data;
@@ -1646,7 +1869,7 @@ const PlayerApp = (() => {
     const { error } = await PlayerCloud.respondToInvite(inviteId, accept, deviceId);
     if (error) { toast('Error: ' + (error.message || 'Try again')); return; }
     pendingInvites = pendingInvites.filter(i => i.id !== inviteId);
-    toast(accept ? '✅ Accepted! Waiting for queue master.' : '✕ Declined.');
+    toast(accept ? 'Accepted! Waiting for queue master.' : 'Declined.');
     renderQueueTab();
   }
 
@@ -1686,15 +1909,16 @@ const PlayerApp = (() => {
     const btn = document.querySelector('.btn-join');
     if (btn) {
       btn.disabled = true;
-      btn.textContent = '⏳ Sending request…';
+      btn.innerHTML = `${ic('hourglass')} Sending request…`;
       btn.style.opacity = '0.7';
     }
 
     const p = playerData;
     PlayerCloud.submitQueueRequest(deviceId, linkedId, profile.displayName, p?.skill_level || profile.skillLevel)
-      .then(({ error }) => {
+      .then(async ({ error }) => {
         if (error) {
           hasPendingQueueRequest = false;
+          if (error.code === '42501' && await recoverLostLink()) return;
           Dialog.alert({ title: "Couldn't send request", message: error.message || 'Please try again.' });
           renderQueueTab(); // restore button
           return;
@@ -1703,7 +1927,7 @@ const PlayerApp = (() => {
         // Replace button with pending notice immediately — no need to wait for DB re-query
         const actionRow = document.querySelector('.action-row');
         if (actionRow) {
-          actionRow.innerHTML = `<div class="pending-queue-notice">⏳ Queue request sent — waiting for queue master…</div>`;
+          actionRow.innerHTML = `<div class="pending-queue-notice">${ic('hourglass')} Queue request sent — waiting for queue master…</div>`;
         }
         document.querySelector('.session-on-card')?.remove();
         toast('Request sent! Waiting for queue master.');
@@ -1739,6 +1963,7 @@ const PlayerApp = (() => {
     }))) return;
     const { error } = await PlayerCloud.submitLeaveRequest(deviceId, linkedId, profile.displayName);
     if (error) {
+      if (error.code === '42501' && await recoverLostLink()) return;
       Dialog.alert({ title: "Couldn't send request", message: error.message || 'Please try again.' });
       return;
     }
@@ -1746,7 +1971,7 @@ const PlayerApp = (() => {
     // Show pending leave state in action row
     const actionRow = document.querySelector('.action-row');
     if (actionRow) {
-      actionRow.innerHTML = `<div class="pending-queue-notice" style="border-color:rgba(253,121,168,.3);background:rgba(253,121,168,.08);color:#fd79a8">🚪 Leave request sent — waiting for queue master…</div>`;
+      actionRow.innerHTML = `<div class="pending-queue-notice" style="border-color:rgba(253,121,168,.3);background:rgba(253,121,168,.08);color:#fd79a8">${ic('log-out')} Leave request sent — waiting for queue master…</div>`;
     }
   }
 
@@ -1764,7 +1989,7 @@ const PlayerApp = (() => {
     const winRate       = totalMatches > 0 ? Math.round((totalWins / totalMatches) * 100) : 0;
     const rating        = p?.rating || 1200;
     const streak        = p?.streak || 0;
-    const streakStr     = streak > 0 ? `🔥 ${streak}W streak` : streak < 0 ? `❄️ ${Math.abs(streak)}L streak` : '—';
+    const streakStr     = streak > 0 ? `${ic('flame')} ${streak}W streak` : streak < 0 ? `${ic('snowflake')} ${Math.abs(streak)}L streak` : '—';
 
     // Today's stats
     const todayStart = new Date(); todayStart.setHours(0,0,0,0);
@@ -1816,9 +2041,9 @@ const PlayerApp = (() => {
 
         <div class="section-block">
           <h4>Insights</h4>
-          ${bestPartner ? `<div class="insight-row">🤝 Best partner: <strong>${esc(bestPartner.name)}</strong> (${bestPartner.wins}W/${bestPartner.games - bestPartner.wins}L together)</div>` : ''}
-          ${toughOpp    ? `<div class="insight-row">⚔️ Toughest opp: <strong>${esc(toughOpp.name)}</strong> (${toughOpp.wins}W/${toughOpp.losses}L vs them)</div>` : ''}
-          ${peakHour    ? `<div class="insight-row">⏰ Peak hours: <strong>${peakHour}</strong></div>` : ''}
+          ${bestPartner ? `<div class="insight-row">${ic('users')} Best partner: <strong>${esc(bestPartner.name)}</strong> (${bestPartner.wins}W/${bestPartner.games - bestPartner.wins}L together)</div>` : ''}
+          ${toughOpp    ? `<div class="insight-row">${ic('swords')} Toughest opp: <strong>${esc(toughOpp.name)}</strong> (${toughOpp.wins}W/${toughOpp.losses}L vs them)</div>` : ''}
+          ${peakHour    ? `<div class="insight-row">${ic('alarm-clock')} Peak hours: <strong>${peakHour}</strong></div>` : ''}
           ${!bestPartner && !toughOpp && !peakHour ? '<div class="empty-note">Play more games to unlock insights!</div>' : ''}
         </div>
 
@@ -1831,9 +2056,9 @@ const PlayerApp = (() => {
 
   function perksTeaser(lines) {
     return `<div class="section-block perk-teaser">
-      <h4>⭐ Members see more</h4>
-      <ul class="perk-list">${lines.map(l => `<li>${esc(l)}</li>`).join('')}</ul>
-      <button class="btn-member-cta" onclick="PlayerApp.openOffer()">⭐ See membership</button>
+      <h4>${ic('star')} Members see more</h4>
+      <ul class="perk-list">${lines.map(([icon, text]) => `<li>${ic(icon)} ${esc(text)}</li>`).join('')}</ul>
+      <button class="btn-member-cta" onclick="PlayerApp.openOffer()">${ic('star')} See membership</button>
     </div>`;
   }
 
@@ -1857,16 +2082,16 @@ const PlayerApp = (() => {
     if (!linkedId) return '';
     if (!isMember()) {
       return isWalkIn() ? perksTeaser([
-        '🤝 Your win % with every partner, and your best partner',
-        '⚔️ Who you face most, and your toughest opponent',
-        '📈 Your rating trend over time',
-        '📅 Month by month: games, wins and calories',
-        '🏟 Every visit broken down',
-        '🕐 Your full game history',
+        ['users', 'Your win % with every partner, and your best partner'],
+        ['swords', 'Who you face most, and your toughest opponent'],
+        ['trending-up', 'Your rating trend over time'],
+        ['calendar', 'Month by month: games, wins and calories'],
+        ['map-pin', 'Every visit broken down'],
+        ['history', 'Your full game history'],
       ]) : '';
     }
     if (!myMatches.length) {
-      return `<div class="section-block"><h4>⭐ Member stats</h4><div class="empty-note">Play a few games and your detailed stats show up here.</div></div>`;
+      return `<div class="section-block"><h4>${ic('star')} Member stats</h4><div class="empty-note">Play a few games and your detailed stats show up here.</div></div>`;
     }
     const partners = PlayerStats.partnerStats(linkedId, myMatches);
     const opponents = PlayerStats.opponentStats(linkedId, myMatches);
@@ -1877,7 +2102,7 @@ const PlayerApp = (() => {
     const trend = PlayerStats.ratingTrend(ratingHistory);
 
     const trendHtml = trend && trend.points >= 2 ? `<div class="section-block">
-        <h4>📈 Rating trend</h4>
+        <h4>${ic('trending-up')} Rating trend</h4>
         <div class="stat-row"><span>Then → now</span><strong>${trend.start} → ${trend.now} (${trend.change >= 0 ? '+' : ''}${trend.change})</strong></div>
         <div class="stat-row"><span>Peak</span><strong>${trend.peak}</strong></div>
         <div class="stat-row"><span>Lowest</span><strong>${trend.low}</strong></div>
@@ -1885,20 +2110,20 @@ const PlayerApp = (() => {
       </div>` : '';
 
     return `
-      <div class="member-section-label">⭐ Member stats</div>
+      <div class="member-section-label">${ic('star')} Member stats</div>
       ${trendHtml}
       <div class="section-block">
-        <h4>🤝 Partners</h4>
+        <h4>${ic('users')} Partners</h4>
         ${best ? `<div class="insight-row">Best partner: <strong>${nameHtml(best.id)}</strong> — ${best.winPct}% over ${best.games} games</div>` : ''}
         ${partners.length ? personTable(partners.slice(0, 8)) : '<div class="empty-note">No doubles partners yet.</div>'}
       </div>
       <div class="section-block">
-        <h4>⚔️ Opponents</h4>
+        <h4>${ic('swords')} Opponents</h4>
         ${tough ? `<div class="insight-row">Toughest: <strong>${nameHtml(tough.id)}</strong> — you win ${tough.winPct}% (${winLoss(tough)})</div>` : ''}
         ${opponents.length ? personTable(opponents.slice(0, 8)) : '<div class="empty-note">No opponents yet.</div>'}
       </div>
       <div class="section-block">
-        <h4>📅 Month by month</h4>
+        <h4>${ic('calendar')} Month by month</h4>
         <div class="perk-table">
           <div class="perk-tr perk-th"><span>Month</span><span>Games</span><span>W / L</span><span>kcal</span></div>
           ${months.map(m => `<div class="perk-tr">
@@ -1907,7 +2132,7 @@ const PlayerApp = (() => {
         </div>
       </div>
       <div class="section-block">
-        <h4>🏟 Visits</h4>
+        <h4>${ic('map-pin')} Visits</h4>
         ${days.map(d => `<div class="visit-row">
           <div class="visit-head">
             <strong>${esc(fmtDay(d.key))}</strong>
@@ -1981,7 +2206,7 @@ const PlayerApp = (() => {
           <span class="hist-score">${score}</span>
           <span class="hist-meta">${esc(dateStr)} ${esc(timeStr)}</span>
           ${dur ? `<span class="hist-meta">${esc(dur)}</span>` : ''}
-          ${cal ? `<span class="hist-meta">🔥${esc(cal)}</span>` : ''}
+          ${cal ? `<span class="hist-meta status-ic">${ic('flame')}${esc(cal)}</span>` : ''}
         </div>
         <div class="hist-teams">
           <span class="hist-my-team">${myTeam}</span>
@@ -1993,10 +2218,10 @@ const PlayerApp = (() => {
 
     const more = myMatches.length - shown.length;
     const teaser = walkIn && more > 0
-      ? perksTeaser([`🕐 All ${myMatches.length} of your games, grouped by visit`, '🤝 Partner and opponent stats', '📅 Month-by-month summary'])
+      ? perksTeaser([['history', `All ${myMatches.length} of your games, grouped by visit`], ['users', 'Partner and opponent stats'], ['calendar', 'Month-by-month summary']])
       : '';
     el.innerHTML = `<div class="tab-scroll">
-      ${member ? '<div class="member-section-label">⭐ Full history</div>' : ''}
+      ${member ? `<div class="member-section-label">${ic('star')} Full history</div>` : ''}
       ${rows}
       ${teaser}
     </div>`;
@@ -2012,14 +2237,14 @@ const PlayerApp = (() => {
 
     const tipsHtml = tips.length
       ? tips.map(t => `<div class="tip-card ${t.type}">
-          <div class="tip-icon">${t.icon}</div>
+          <div class="tip-icon">${ic(t.icon)}</div>
           <div><div class="tip-title">${esc(t.title)}</div><div class="tip-text">${esc(t.text)}</div></div>
         </div>`).join('')
       : '<div class="empty-note">Play some matches to get personalized tips!</div>';
 
     const badgesHtml = badges.map(b => `
       <div class="badge-card ${b.earned ? 'earned' : 'locked'}">
-        <div class="badge-icon">${b.earned ? b.icon : '🔒'}</div>
+        <div class="badge-icon">${ic(b.earned ? b.icon : 'lock')}</div>
         <div class="badge-label">${esc(b.label)}</div>
         <div class="badge-desc">${esc(b.desc)}</div>
       </div>`).join('');
@@ -2027,11 +2252,11 @@ const PlayerApp = (() => {
     el.innerHTML = `
       <div class="tab-scroll">
         <div class="section-block">
-          <h4>💡 Tips for You</h4>
+          <h4>${ic('lightbulb')} Tips for you</h4>
           ${tipsHtml}
         </div>
         <div class="section-block">
-          <h4>🏅 Badges</h4>
+          <h4>${ic('award')} Badges</h4>
           <div class="badges-grid">${badgesHtml}</div>
         </div>
       </div>`;
@@ -2051,7 +2276,7 @@ const PlayerApp = (() => {
     if (isMember()) {
       const until = memberUntil();
       const days = until ? PlayerStats.daysUntil(until) : null;
-      return `<div class="member-pill-lg">⭐ Member${membership?.plan ? ` · ${esc(membership.plan)}` : ''}</div>
+      return `<div class="member-pill-lg">${ic('star')} Member${membership?.plan ? ` · ${esc(membership.plan)}` : ''}</div>
         ${until ? `<div class="member-until">until ${esc(fmtDay(until))}</div>` : ''}
         ${days != null && days >= 0 && days <= 14
           ? `<div class="member-renew">Renews soon — ${days === 0 ? 'your membership ends today' : `${days} day${days === 1 ? '' : 's'} left`}. Ask your queue master to renew.</div>`
@@ -2075,14 +2300,14 @@ const PlayerApp = (() => {
           ${r.note ? `<div class="exclusion-note">“${esc(r.note)}”</div>` : ''}
           <div class="exclusion-status status-${esc(r.status || 'pending')}">${esc(status)}</div>
         </div>
-        <button class="btn-exclusion-remove" title="Withdraw this request" onclick="PlayerApp.removeExclusion('${uid(r.excluded_player_id)}')">✕</button>
+        <button class="btn-exclusion-remove" title="Withdraw this request" onclick="PlayerApp.removeExclusion('${uid(r.excluded_player_id)}')">${ic('x')}</button>
       </div>`;
     }).join('');
     const choices = allPlayers
       .filter(p => p.id !== linkedId && !activeIds.has(p.id))
       .sort((a, b) => String(a.name).localeCompare(String(b.name)));
     return `<div class="section-block">
-      <h4>🚫 Prefer not to be matched with</h4>
+      <h4>${ic('ban')} Prefer not to be matched with</h4>
       <p class="profile-note">Ask your queue master not to put you in a game with someone. ${esc(EXCLUSION_DISCLAIMER)}</p>
       ${rows || '<div class="empty-note">No requests.</div>'}
       <div class="exclusion-form">
@@ -2125,7 +2350,7 @@ const PlayerApp = (() => {
           <div class="profile-name">${esc(profile.displayName)}</div>
           <div class="profile-level-badge level-badge-lg">${esc(level)}</div>
           ${memberHeroHtml()}
-          ${linkedId ? '<div class="linked-badge">✅ Account linked</div>' : '<div class="linked-badge unlinked">⏳ Pending approval</div>'}
+          ${linkedId ? `<div class="linked-badge">${ic('circle-check')} Account linked</div>` : `<div class="linked-badge unlinked">${ic('hourglass')} Pending approval</div>`}
         </div>
 
         ${buildOfferCard()}
@@ -2145,20 +2370,20 @@ const PlayerApp = (() => {
         </div>
 
         <div class="section-block">
-          <h4>🏟 My Clubs</h4>
+          <h4>${ic('map-pin')} My clubs</h4>
           ${clubs.map(c => `<div class="profile-row club-row">
               <span>${esc(c.name)} <span class="club-code-chip">${esc(c.code)}</span>${c.id === club?.id ? ' <span class="you-badge">NOW</span>' : ''}</span>
               <span>
                 ${c.id === club?.id ? '' : `<button class="btn-outline-sm" onclick="PlayerApp.switchClub('${uid(c.id)}')">Open</button>`}
-                <button class="btn-exclusion-remove" title="Remove from this phone" onclick="PlayerApp.leaveClub('${uid(c.id)}')">✕</button>
+                <button class="btn-exclusion-remove" title="Remove from this phone" onclick="PlayerApp.leaveClub('${uid(c.id)}')">${ic('x')}</button>
               </span>
             </div>`).join('')}
-          <button class="btn-outline-sm" onclick="PlayerApp.joinAnotherClub()">➕ Join another club</button>
+          <button class="btn-outline-sm" onclick="PlayerApp.joinAnotherClub()">${ic('plus')} Join another club</button>
         </div>
 
         <div class="section-block">
-          <button class="btn-outline-sm" onclick="PlayerApp.editProfile()">✏️ Edit Profile</button>
-          <button class="btn-outline-sm danger" onclick="PlayerApp.resetProfile()">🗑 Reset App</button>
+          <button class="btn-outline-sm" onclick="PlayerApp.editProfile()">${ic('pencil')} Edit profile</button>
+          <button class="btn-outline-sm danger" onclick="PlayerApp.resetProfile()">${ic('trash')} Reset app</button>
         </div>
 
         ${accountSectionHtml()}
@@ -2222,7 +2447,7 @@ const PlayerApp = (() => {
   }
 
   function editProfile() {
-    showScreen('screen-setup');
+    openSetup(true);
     // Pre-fill form
     setTimeout(() => {
       const f = document.getElementById('setup-form');
@@ -2236,6 +2461,8 @@ const PlayerApp = (() => {
       document.getElementById('setup-play-style').value = profile.playStyle || '';
       syncGamePriorityRow();
       prefillLevel();
+      syncChoices();
+      updateAvatarPreview();
       if (profile.weightKg) {
         document.getElementById('weight-toggle').checked = true;
         document.getElementById('weight-row').style.display = 'block';
@@ -2276,7 +2503,7 @@ const PlayerApp = (() => {
     const mem = document.getElementById('header-member');
     if (mem) {
       mem.hidden = !isMember();
-      mem.textContent = isMember() ? '⭐ Member' : '';
+      mem.innerHTML = isMember() ? `${ic('star')} Member` : '';
     }
   }
 

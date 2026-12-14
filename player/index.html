@@ -24,7 +24,7 @@
   <!-- ══ Welcome Screen (new on this phone) ═════════════════ -->
   <div id="screen-welcome" class="screen">
     <div class="setup-header">
-      <div class="setup-emoji">🏸</div>
+      <div class="setup-emoji"><i data-icon="shuttle"></i></div>
       <h2>Welcome!</h2>
       <p>Join the queue, see your games and keep your stats — on any phone.</p>
     </div>
@@ -38,7 +38,7 @@
   <!-- ══ Account Screen (create / sign in) ═══════════════════ -->
   <div id="screen-account" class="screen">
     <div class="setup-header">
-      <div class="setup-emoji">🔐</div>
+      <div class="setup-emoji"><i data-icon="key"></i></div>
       <h2 id="account-title">Create account</h2>
       <p id="account-subtitle">Next you'll set up your player profile.</p>
     </div>
@@ -58,16 +58,16 @@
         <input type="password" id="account-confirm" maxlength="72" autocomplete="new-password">
       </div>
       <div id="account-error" class="club-error" role="alert"></div>
-      <button type="submit" class="btn-submit" id="account-submit">Continue →</button>
+      <button type="submit" class="btn-submit" id="account-submit">Continue <i data-icon="arrow-right"></i></button>
       <p class="welcome-note" id="account-forgot" hidden>Forgot your password? Ask your queue master to reset it.</p>
-      <button type="button" class="btn-link" onclick="PlayerApp.showWelcome()">← Back</button>
+      <button type="button" class="btn-link" onclick="PlayerApp.showWelcome()"><i data-icon="arrow-left"></i> Back</button>
     </form>
   </div>
 
   <!-- ══ Club Screen (choose club by code) ═══════════════════ -->
   <div id="screen-club" class="screen">
     <div class="setup-header">
-      <div class="setup-emoji">🏸</div>
+      <div class="setup-emoji"><i data-icon="qr-code"></i></div>
       <h2>Join Your Club</h2>
       <p>Scan the QR code at your club, or type the club code your queue master gives you.</p>
     </div>
@@ -79,134 +79,205 @@
       </div>
       <div id="club-info" class="club-info" hidden></div>
       <div id="club-error" class="club-error" role="alert"></div>
-      <button type="submit" class="btn-submit">Join Club →</button>
+      <button type="submit" class="btn-submit">Join club <i data-icon="arrow-right"></i></button>
     </form>
     <div id="club-list" class="club-list"></div>
   </div>
 
-  <!-- ══ Setup Screen ════════════════════════════════════════ -->
+  <!-- ══ Setup Screen: onboarding, one question per page ═════ -->
   <div id="screen-setup" class="screen">
-    <div class="setup-header">
-      <div class="setup-emoji">🏸</div>
-      <h2>Set Up Your Profile</h2>
-      <p>This is saved on your phone. You only do this once.</p>
+    <div class="ob-top">
+      <button type="button" class="ob-back" id="ob-back" aria-label="Back"><i data-icon="arrow-left"></i></button>
+      <div class="ob-progress" aria-hidden="true"><div class="ob-progress-fill" id="ob-progress-fill"></div></div>
+      <span class="ob-count" id="ob-count"></span>
+      <button type="button" class="ob-save" id="ob-save" hidden>Save</button>
     </div>
 
     <form id="setup-form" novalidate>
-      <div class="form-group">
-        <label for="setup-name">Display Name *</label>
-        <input type="text" id="setup-name" placeholder="Your name" required autocomplete="name">
-      </div>
 
-      <div class="form-group">
-        <label for="setup-contact">Contact Number (optional — only your queue master sees it)</label>
-        <input type="tel" id="setup-contact" placeholder="+63 912 345 6789" autocomplete="tel">
-      </div>
-
-      <div class="form-group">
-        <label for="setup-plays-as">In doubles, I play on the… (optional)</label>
-        <select id="setup-plays-as">
-          <option value="">Skip this question</option>
-          <option value="M">Men's side</option>
-          <option value="F">Women's side</option>
-          <option value="either">Either — put me anywhere</option>
-          <option value="undisclosed">Prefer not to say</option>
-        </select>
-        <div class="weight-hint">
-          🏸 Only used to set up mixed, men's and women's doubles. "Either", "Prefer not to say" and skipping are saved the same way, so nobody can tell which you picked. You can change it any time in your profile.
+      <!-- 1. Name -->
+      <section class="ob-step" data-step="name">
+        <div class="ob-art"><div class="ob-avatar" id="ob-avatar"><i data-icon="user"></i></div></div>
+        <div class="ob-kicker">Let's get you on court</div>
+        <h2 class="ob-title">What should we call you?</h2>
+        <p class="ob-sub">Your queue master and the other players will see this name.</p>
+        <input type="text" id="setup-name" class="ob-big-input" placeholder="Your name" required
+               autocomplete="name" maxlength="40" enterkeyhint="next">
+        <div class="ob-actions">
+          <button type="button" class="btn-submit ob-next" data-ob-next>Continue <i data-icon="arrow-right"></i></button>
         </div>
-      </div>
+      </section>
 
-      <div class="form-group">
-        <label for="setup-game-types">Which games do you play? (optional)</label>
-        <select id="setup-game-types">
-          <option value="">Skip this question</option>
-          <option value="mixed">Mixed doubles</option>
-          <option value="same">Men's or women's doubles</option>
-          <option value="both">Both — I'm an all-rounder</option>
-        </select>
-      </div>
-
-      <div class="form-group" id="game-priority-row" hidden>
-        <label for="setup-game-priority">Top priority?</label>
-        <select id="setup-game-priority">
-          <option value="">No preference</option>
-          <option value="mixed">Mixed doubles</option>
-          <option value="same">Men's or women's doubles</option>
-        </select>
-      </div>
-
-      <div class="form-group">
-        <label for="setup-play-style">What kind of game are you looking for?</label>
-        <select id="setup-play-style">
-          <option value="">Either</option>
-          <option value="friendly">Friendly — for fun</option>
-          <option value="competitive">Competitive — I want a challenge</option>
-        </select>
-        <div class="weight-hint">
-          🤝 Helps your queue master set up games you'll enjoy. They still balance the queue, levels and numbers on the night.
-        </div>
-      </div>
-
-      <div class="form-group" id="level-group">
-        <label>Your level</label>
-        <div id="level-choose">
-          <div class="weight-hint level-hint">
-            🙂 There's no wrong answer — your queue master confirms your level after you join. Pick whichever way is easiest for you.
+      <!-- 2. Level -->
+      <section class="ob-step" data-step="level">
+        <div class="ob-art ob-art-gold"><i data-icon="trophy"></i></div>
+        <div class="ob-kicker" id="ob-hello">Nice to meet you!</div>
+        <h2 class="ob-title">How's your game?</h2>
+        <p class="ob-sub">No wrong answers — your queue master fine-tunes your level after you play.</p>
+        <div id="level-group">
+          <div id="level-choose">
+            <div class="level-modes">
+              <button type="button" class="level-mode-btn" data-mode="letters">
+                <span class="choice-ic"><i data-icon="type"></i></span>
+                <span class="choice-text"><strong>I know my level</strong><small>Pick a letter, G to A+</small></span>
+              </button>
+              <button type="button" class="level-mode-btn" data-mode="category">
+                <span class="choice-ic"><i data-icon="layers"></i></span>
+                <span class="choice-text"><strong>Pick a category</strong><small>Beginner, intermediate or advanced</small></span>
+              </button>
+              <button type="button" class="level-mode-btn" data-mode="quiz">
+                <span class="choice-ic"><i data-icon="compass"></i></span>
+                <span class="choice-text"><strong>Help me find it</strong><small>5 quick questions</small></span>
+              </button>
+            </div>
+            <div class="level-panel" id="level-panel-letters" hidden>
+              <input type="hidden" id="setup-level" value="">
+              <div class="letter-grid">
+                <button type="button" class="letter-chip" data-field="setup-level" data-value="G">G</button>
+                <button type="button" class="letter-chip" data-field="setup-level" data-value="F">F</button>
+                <button type="button" class="letter-chip" data-field="setup-level" data-value="F+">F+</button>
+                <button type="button" class="letter-chip" data-field="setup-level" data-value="E">E</button>
+                <button type="button" class="letter-chip" data-field="setup-level" data-value="E+">E+</button>
+                <button type="button" class="letter-chip" data-field="setup-level" data-value="D">D</button>
+                <button type="button" class="letter-chip" data-field="setup-level" data-value="D+">D+</button>
+                <button type="button" class="letter-chip" data-field="setup-level" data-value="C">C</button>
+                <button type="button" class="letter-chip" data-field="setup-level" data-value="C+">C+</button>
+                <button type="button" class="letter-chip" data-field="setup-level" data-value="B">B</button>
+                <button type="button" class="letter-chip" data-field="setup-level" data-value="B+">B+</button>
+                <button type="button" class="letter-chip" data-field="setup-level" data-value="A">A</button>
+                <button type="button" class="letter-chip" data-field="setup-level" data-value="A+">A+</button>
+              </div>
+              <div class="letter-scale"><span>Beginner</span><span>Intermediate</span><span>Elite</span></div>
+            </div>
+            <div class="level-panel" id="level-panel-category" hidden>
+              <div id="level-categories" class="level-cards"></div>
+            </div>
+            <div class="level-panel" id="level-panel-quiz" hidden>
+              <div id="level-quiz"></div>
+            </div>
           </div>
-          <div class="level-modes">
-            <button type="button" class="level-mode-btn" data-mode="letters">🔤 I know my level</button>
-            <button type="button" class="level-mode-btn" data-mode="category">🏸 Pick a category</button>
-            <button type="button" class="level-mode-btn" data-mode="quiz">🧭 Help me find my level</button>
-          </div>
-          <div class="level-panel" id="level-panel-letters" hidden>
-            <label for="setup-level">Letter level</label>
-            <select id="setup-level">
-              <option value="G">G — Beginner</option>
-              <option value="F">F</option>
-              <option value="F+">F+</option>
-              <option value="E">E</option>
-              <option value="E+">E+</option>
-              <option value="D">D</option>
-              <option value="D+">D+</option>
-              <option value="C" selected>C — Intermediate</option>
-              <option value="C+">C+</option>
-              <option value="B">B</option>
-              <option value="B+">B+</option>
-              <option value="A">A — Advanced</option>
-              <option value="A+">A+ — Elite</option>
-            </select>
-          </div>
-          <div class="level-panel" id="level-panel-category" hidden>
-            <div id="level-categories" class="level-cards"></div>
-          </div>
-          <div class="level-panel" id="level-panel-quiz" hidden>
-            <div id="level-quiz"></div>
-          </div>
+          <div id="level-readonly" class="level-readonly" hidden></div>
         </div>
-        <div id="level-readonly" class="level-readonly" hidden></div>
-      </div>
+        <div class="ob-actions">
+          <button type="button" class="btn-submit ob-next" data-ob-next>Continue <i data-icon="arrow-right"></i></button>
+        </div>
+      </section>
 
-      <div class="form-group">
-        <div class="toggle-row">
-          <input type="checkbox" id="weight-toggle">
-          <label for="weight-toggle">Enter my weight for accurate calorie tracking</label>
+      <!-- 3. Doubles side -->
+      <section class="ob-step" data-step="side">
+        <div class="ob-art ob-art-blue"><i data-icon="users"></i></div>
+        <div class="ob-kicker">Doubles time</div>
+        <h2 class="ob-title">Which side do you play on?</h2>
+        <p class="ob-sub">Only used to set up mixed, men's and women's doubles.</p>
+        <input type="hidden" id="setup-plays-as" value="">
+        <div class="choice-list">
+          <button type="button" class="choice-card" data-field="setup-plays-as" data-value="M" data-advance>
+            <span class="choice-ic"><i data-icon="mars"></i></span><span class="choice-text"><strong>Men's side</strong></span>
+          </button>
+          <button type="button" class="choice-card" data-field="setup-plays-as" data-value="F" data-advance>
+            <span class="choice-ic"><i data-icon="venus"></i></span><span class="choice-text"><strong>Women's side</strong></span>
+          </button>
+          <button type="button" class="choice-card" data-field="setup-plays-as" data-value="either" data-advance>
+            <span class="choice-ic"><i data-icon="shuffle"></i></span><span class="choice-text"><strong>Either</strong><small>Put me anywhere</small></span>
+          </button>
+          <button type="button" class="choice-card" data-field="setup-plays-as" data-value="undisclosed" data-advance>
+            <span class="choice-ic"><i data-icon="eye-off"></i></span><span class="choice-text"><strong>Prefer not to say</strong></span>
+          </button>
         </div>
-        <div id="weight-row" style="display:none">
-          <input type="number" id="setup-weight" placeholder="Weight in kg (e.g. 65)" min="30" max="200" step="0.5">
+        <p class="ob-fine"><i data-icon="lock"></i> "Either", "Prefer not to say" and skipping are saved the same way, so nobody can tell which you picked.</p>
+        <div class="ob-actions">
+          <button type="button" class="btn-link ob-skip" data-ob-skip="setup-plays-as">Skip this one</button>
         </div>
-        <div class="weight-hint">
-          💡 Weight is optional and never leaves your phone. If you skip it, we'll estimate calories using an average — slightly less accurate but still useful.
-        </div>
-      </div>
+      </section>
 
-      <button type="submit" class="btn-submit">Save &amp; Continue →</button>
+      <!-- 4. Games -->
+      <section class="ob-step" data-step="games">
+        <div class="ob-art ob-art-purple"><i data-icon="shuttle"></i></div>
+        <div class="ob-kicker">Your kind of game</div>
+        <h2 class="ob-title">Which games do you play?</h2>
+        <p class="ob-sub">We'll try to put you in the games you enjoy.</p>
+        <input type="hidden" id="setup-game-types" value="">
+        <div class="choice-list">
+          <button type="button" class="choice-card" data-field="setup-game-types" data-value="mixed" data-advance>
+            <span class="choice-ic"><i data-icon="users"></i></span><span class="choice-text"><strong>Mixed doubles</strong></span>
+          </button>
+          <button type="button" class="choice-card" data-field="setup-game-types" data-value="same" data-advance>
+            <span class="choice-ic"><i data-icon="user"></i></span><span class="choice-text"><strong>Men's or women's doubles</strong></span>
+          </button>
+          <button type="button" class="choice-card" data-field="setup-game-types" data-value="both">
+            <span class="choice-ic"><i data-icon="infinity"></i></span><span class="choice-text"><strong>All-rounder</strong><small>I play them all</small></span>
+          </button>
+        </div>
+        <div id="game-priority-row" class="ob-sub-question" hidden>
+          <div class="ob-sub-title">Nice! Any favourite?</div>
+          <input type="hidden" id="setup-game-priority" value="">
+          <div class="chip-row">
+            <button type="button" class="pill-chip" data-field="setup-game-priority" data-value="">No preference</button>
+            <button type="button" class="pill-chip" data-field="setup-game-priority" data-value="mixed">Mixed</button>
+            <button type="button" class="pill-chip" data-field="setup-game-priority" data-value="same">Men's / women's</button>
+          </div>
+        </div>
+        <div class="ob-actions">
+          <button type="button" class="btn-submit ob-next" data-ob-next id="ob-games-next" hidden>Continue <i data-icon="arrow-right"></i></button>
+          <button type="button" class="btn-link ob-skip" data-ob-skip="setup-game-types">Skip this one</button>
+        </div>
+      </section>
+
+      <!-- 5. Vibe -->
+      <section class="ob-step" data-step="vibe">
+        <div class="ob-art ob-art-coral"><i data-icon="flame"></i></div>
+        <div class="ob-kicker">Almost done</div>
+        <h2 class="ob-title">What's your vibe on court?</h2>
+        <p class="ob-sub">Helps your queue master set up games you'll enjoy.</p>
+        <input type="hidden" id="setup-play-style" value="">
+        <div class="choice-list">
+          <button type="button" class="choice-card" data-field="setup-play-style" data-value="friendly" data-advance>
+            <span class="choice-ic"><i data-icon="smile"></i></span><span class="choice-text"><strong>Friendly</strong><small>Good rallies, good company</small></span>
+          </button>
+          <button type="button" class="choice-card" data-field="setup-play-style" data-value="competitive" data-advance>
+            <span class="choice-ic"><i data-icon="swords"></i></span><span class="choice-text"><strong>Competitive</strong><small>Bring on the challenge</small></span>
+          </button>
+          <button type="button" class="choice-card" data-field="setup-play-style" data-value="either" data-advance>
+            <span class="choice-ic"><i data-icon="shuffle"></i></span><span class="choice-text"><strong>A bit of both</strong><small>Whatever's on</small></span>
+          </button>
+        </div>
+        <div class="ob-actions">
+          <button type="button" class="btn-link ob-skip" data-ob-skip="setup-play-style">Skip this one</button>
+        </div>
+      </section>
+
+      <!-- 6. Extras -->
+      <section class="ob-step" data-step="extras">
+        <div class="ob-art ob-art-green"><i data-icon="sparkles"></i></div>
+        <div class="ob-kicker">Last step</div>
+        <h2 class="ob-title">A couple of extras</h2>
+        <p class="ob-sub">Both optional — skip straight to the court if you like.</p>
+        <label class="ob-field">
+          <span class="ob-field-label"><i data-icon="phone"></i> Contact number</span>
+          <input type="tel" id="setup-contact" placeholder="+63 912 345 6789" autocomplete="tel">
+          <span class="ob-field-note">Only your queue master sees it.</span>
+        </label>
+        <div class="ob-field">
+          <div class="toggle-row">
+            <input type="checkbox" id="weight-toggle">
+            <label for="weight-toggle"><i data-icon="flame"></i> Track calories more accurately</label>
+          </div>
+          <div id="weight-row" style="display:none">
+            <input type="number" id="setup-weight" placeholder="Weight in kg (e.g. 65)" min="30" max="200" step="0.5">
+          </div>
+          <span class="ob-field-note">Your weight never leaves your phone. Without it we use an average.</span>
+        </div>
+        <div class="ob-actions">
+          <button type="submit" class="btn-submit ob-finish" id="ob-finish"><i data-icon="party"></i> <span>Let's play!</span></button>
+        </div>
+      </section>
+
     </form>
   </div>
 
   <!-- ══ Pending Approval Screen ═════════════════════════════ -->
   <div id="screen-pending" class="screen">
-    <div class="pending-icon">⏳</div>
+    <div class="pending-icon"><i data-icon="hourglass"></i></div>
     <div class="pending-title">Request Sent!</div>
     <div class="pending-club" id="pending-club"></div>
     <p id="pending-msg">Waiting for the queue master to approve your registration…</p>
@@ -268,19 +339,19 @@
     <!-- Bottom Navigation -->
     <nav class="bottom-nav">
       <button class="nav-btn active" data-tab="queue">
-        <span class="nav-icon">📋</span>Queue
+        <span class="nav-icon"><i data-icon="list-ordered"></i></span>Queue
       </button>
       <button class="nav-btn" data-tab="stats">
-        <span class="nav-icon">📊</span>Stats
+        <span class="nav-icon"><i data-icon="chart"></i></span>Stats
       </button>
       <button class="nav-btn" data-tab="history">
-        <span class="nav-icon">🕐</span>History
+        <span class="nav-icon"><i data-icon="history"></i></span>History
       </button>
       <button class="nav-btn" data-tab="insights">
-        <span class="nav-icon">💡</span>Insights
+        <span class="nav-icon"><i data-icon="lightbulb"></i></span>Insights
       </button>
       <button class="nav-btn" data-tab="profile">
-        <span class="nav-icon">👤</span>Profile
+        <span class="nav-icon"><i data-icon="user"></i></span>Profile
       </button>
     </nav>
 
@@ -291,6 +362,7 @@
   <script src="/js/money.js"></script>
   <script src="/js/levels.js"></script>
   <script src="/js/fairness.js"></script>
+  <script src="/player/js/icons.js"></script>
   <script src="/player/js/player-cloud.js"></script>
   <script src="/player/js/player-tips.js"></script>
   <script src="/player/js/player-stats.js"></script>
