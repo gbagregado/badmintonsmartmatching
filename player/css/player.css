@@ -771,6 +771,7 @@ h4 .ic { color: var(--accent); margin-right: 4px; }
   background: var(--surface) !important;
 }
 .ob-big-input.shake { animation: shake .4s; border-color: var(--danger) !important; }
+.choice-list.shake { animation: shake .4s; }
 @keyframes shake { 20%,60% { transform: translateX(-8px); } 40%,80% { transform: translateX(8px); } }
 .ob-actions { margin-top: auto; padding-top: 22px; display: flex; flex-direction: column; align-items: stretch; gap: 4px; }
 .ob-actions .btn-submit { margin-top: 0; border-radius: 16px; padding: 15px; font-size: 1.02rem; }

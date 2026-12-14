@@ -87,11 +87,13 @@ const PlayerApp = (() => {
   }
 
   const PLAYS_AS_LABEL = {
-    M: "Men's side", F: "Women's side", either: 'Either', undisclosed: 'Prefer not to say',
+    M: 'Male', F: 'Female', either: 'Either — put me anywhere',
   };
 
-  const GAME_TYPE_LABEL = { mixed: 'Mixed doubles', same: "Men's or women's doubles" };
-  const PLAY_STYLE_LABEL = { friendly: 'Friendly', competitive: 'Competitive' };
+  const GAME_TYPE_LABEL = { mixed: 'Mixed doubles', same: 'Same-gender doubles' };
+  const sameLabel = () => profile?.playsAs === 'M' ? "Men's doubles" : profile?.playsAs === 'F' ? "Women's doubles" : GAME_TYPE_LABEL.same;
+  const gameLabel = t => t === 'same' ? sameLabel() : GAME_TYPE_LABEL[t];
+  const PLAY_STYLE_LABEL = { friendly: 'Friendly', competitive: 'Competitive', either: 'A bit of both' };
   const LEVEL_SOURCE_LABEL = { letters: 'You chose it', category: 'From the category you picked', quiz: 'From the level quiz' };
   const SESSION_KIND_LABEL = { open: 'Open play', members: 'Members only', tournament: 'Small tournament', clinic: 'Clinic', other: 'Other' };
   const EXCLUSION_REASONS = { level: 'Level gap', style: 'Playing style', safety: 'Safety concern', other: 'Other' };
@@ -1122,8 +1124,18 @@ const PlayerApp = (() => {
     const both = document.getElementById('setup-game-types')?.value === 'both';
     const row = document.getElementById('game-priority-row');
     if (row) row.hidden = !both;
-    const next = document.getElementById('ob-games-next');
-    if (next) next.hidden = !both;
+  }
+
+  /** Page 4 names the same-gender game after the page 3 answer. */
+  function syncSameLabels() {
+    const side = document.getElementById('setup-plays-as')?.value;
+    const label = side === 'M' ? "Men's doubles" : side === 'F' ? "Women's doubles" : 'Same-gender doubles';
+    const el = document.getElementById('ob-same-label');
+    if (el) el.textContent = label;
+    const chip = document.getElementById('ob-same-chip');
+    if (chip) chip.textContent = side === 'M' ? "Men's" : side === 'F' ? "Women's" : 'Same-gender';
+    const iconEl = document.getElementById('ob-same-icon');
+    if (iconEl) iconEl.innerHTML = ic(side === 'M' ? 'mars' : side === 'F' ? 'venus' : 'user');
   }
 
   /** Card / chip buttons (data-field, data-value) show which value their hidden input holds. */
@@ -1132,6 +1144,10 @@ const PlayerApp = (() => {
       const on = document.getElementById(b.dataset.field)?.value === b.dataset.value;
       b.classList.toggle('selected', on);
       b.setAttribute('aria-pressed', String(on));
+    });
+    // "Continue" appears once the page has an answer (tapping a card also moves on)
+    document.querySelectorAll('#screen-setup [data-ob-next][data-for]').forEach(b => {
+      b.hidden = !document.getElementById(b.dataset.for)?.value;
     });
   }
 
@@ -1179,6 +1195,7 @@ const PlayerApp = (() => {
     if (count) count.textContent = `${ob.index + 1}/${OB_STEPS.length}`;
     const back = document.getElementById('ob-back');
     if (back) back.style.visibility = (ob.index > 0 || ob.editing) ? 'visible' : 'hidden';
+    if (OB_STEPS[ob.index] === 'games') syncSameLabels();
     const hello = document.getElementById('ob-hello');
     const first = (document.getElementById('setup-name')?.value || '').trim().split(/\s+/)[0];
     if (hello) hello.textContent = first ? `Nice to meet you, ${first}!` : 'Nice to meet you!';
@@ -1195,6 +1212,12 @@ const PlayerApp = (() => {
       const input = document.getElementById('setup-name');
       input.classList.remove('shake'); void input.offsetWidth; input.classList.add('shake');
       input.focus();
+      return false;
+    }
+    const required = { side: 'setup-plays-as', games: 'setup-game-types', vibe: 'setup-play-style' }[step];
+    if (required && !document.getElementById(required)?.value) {
+      const list = document.querySelector(`#screen-setup .ob-step[data-step="${step}"] .choice-list`);
+      if (list) { list.classList.remove('shake'); void list.offsetWidth; list.classList.add('shake'); }
       return false;
     }
     if (step === 'level' && !linkedId && !chosenLevel()) {
@@ -1359,12 +1382,11 @@ const PlayerApp = (() => {
       const next = {
         displayName,
         contact:     document.getElementById('setup-contact').value.trim(),
-        playsAs:     document.getElementById('setup-plays-as').value, // '', 'M', 'F', 'either', 'undisclosed'
+        playsAs:     document.getElementById('setup-plays-as').value, // 'M', 'F' or 'either'
         weightKg,
         skillLevel:  level.level,
         levelSource: level.source,
-        playStyle:   ['friendly', 'competitive'].includes(document.getElementById('setup-play-style').value)
-          ? document.getElementById('setup-play-style').value : null,
+        playStyle:   document.getElementById('setup-play-style').value || null, // 'either' → no preference in the cloud
       };
       // Games: one type, all-rounder (null, with an optional priority) or not answered (no key)
       const games = document.getElementById('setup-game-types').value;
@@ -2341,7 +2363,7 @@ const PlayerApp = (() => {
       : `${LEVEL_SOURCE_LABEL[profile.levelSource] || 'You chose it'} — your queue master confirms it`;
     const prefs = playPrefsForDisplay();
     const types = PlayerCloud.gameTypesForCloud(prefs.gameTypes);
-    const gamesLabel = types ? GAME_TYPE_LABEL[types[0]] : prefs.answered ? 'Both — all-rounder' : 'Not answered';
+    const gamesLabel = types ? gameLabel(types[0]) : prefs.answered ? 'Both — all-rounder' : 'Not answered';
 
     el.innerHTML = `
       <div class="tab-scroll">
@@ -2359,9 +2381,9 @@ const PlayerApp = (() => {
           <h4>My Details</h4>
           <div class="profile-row"><span>Name</span><span>${esc(profile.displayName)}</span></div>
           <div class="profile-row"><span>Contact</span><span>${esc(profile.contact || '—')}</span></div>
-          <div class="profile-row"><span>Doubles side</span><span>${esc(PLAYS_AS_LABEL[profile.playsAs] || 'Not answered')}</span></div>
+          <div class="profile-row"><span>Mixed doubles pairing</span><span>${esc(PLAYS_AS_LABEL[profile.playsAs] || 'Not answered')}</span></div>
           <div class="profile-row"><span>Games</span><span>${esc(gamesLabel)}</span></div>
-          ${!types && prefs.answered ? `<div class="profile-row"><span>Top priority</span><span>${esc(GAME_TYPE_LABEL[prefs.gamePriority] || 'No preference')}</span></div>` : ''}
+          ${!types && prefs.answered ? `<div class="profile-row"><span>Top priority</span><span>${esc(gameLabel(prefs.gamePriority) || 'No preference')}</span></div>` : ''}
           <div class="profile-row"><span>Kind of game</span><span>${esc(PLAY_STYLE_LABEL[prefs.playStyle] || 'Either')}</span></div>
           <div class="profile-row"><span>Weight</span><span>${esc(weightNote)}</span></div>
           <div class="profile-row"><span>Level</span><span class="profile-level-cell">${esc(Levels.describe(level))}<small>${esc(levelNote)}</small></span></div>
@@ -2454,7 +2476,7 @@ const PlayerApp = (() => {
       if (!f || !profile) return;
       document.getElementById('setup-name').value    = profile.displayName || '';
       document.getElementById('setup-contact').value = profile.contact || '';
-      document.getElementById('setup-plays-as').value = profile.playsAs || '';
+      document.getElementById('setup-plays-as').value = ['M', 'F', 'either'].includes(profile.playsAs) ? profile.playsAs : '';
       const types = PlayerCloud.gameTypesForCloud(profile.gameTypes);
       document.getElementById('setup-game-types').value = types ? types[0] : ('gameTypes' in profile ? 'both' : '');
       document.getElementById('setup-game-priority').value = profile.gamePriority || '';

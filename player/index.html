@@ -163,30 +163,26 @@
         </div>
       </section>
 
-      <!-- 3. Doubles side -->
+      <!-- 3. Mixed doubles pairing -->
       <section class="ob-step" data-step="side">
-        <div class="ob-art ob-art-blue"><i data-icon="users"></i></div>
-        <div class="ob-kicker">Doubles time</div>
-        <h2 class="ob-title">Which side do you play on?</h2>
-        <p class="ob-sub">Only used to set up mixed, men's and women's doubles.</p>
+        <div class="ob-art ob-art-blue"><i data-icon="target"></i></div>
+        <div class="ob-kicker">Pairing</div>
+        <h2 class="ob-title">For mixed doubles, count me as…</h2>
+        <p class="ob-sub">We use this to pair players fairly in mixed, men's and women's doubles.</p>
         <input type="hidden" id="setup-plays-as" value="">
         <div class="choice-list">
           <button type="button" class="choice-card" data-field="setup-plays-as" data-value="M" data-advance>
-            <span class="choice-ic"><i data-icon="mars"></i></span><span class="choice-text"><strong>Men's side</strong></span>
+            <span class="choice-ic"><i data-icon="mars"></i></span><span class="choice-text"><strong>Male</strong></span>
           </button>
           <button type="button" class="choice-card" data-field="setup-plays-as" data-value="F" data-advance>
-            <span class="choice-ic"><i data-icon="venus"></i></span><span class="choice-text"><strong>Women's side</strong></span>
+            <span class="choice-ic"><i data-icon="venus"></i></span><span class="choice-text"><strong>Female</strong></span>
           </button>
           <button type="button" class="choice-card" data-field="setup-plays-as" data-value="either" data-advance>
             <span class="choice-ic"><i data-icon="shuffle"></i></span><span class="choice-text"><strong>Either</strong><small>Put me anywhere</small></span>
           </button>
-          <button type="button" class="choice-card" data-field="setup-plays-as" data-value="undisclosed" data-advance>
-            <span class="choice-ic"><i data-icon="eye-off"></i></span><span class="choice-text"><strong>Prefer not to say</strong></span>
-          </button>
         </div>
-        <p class="ob-fine"><i data-icon="lock"></i> "Either", "Prefer not to say" and skipping are saved the same way, so nobody can tell which you picked.</p>
         <div class="ob-actions">
-          <button type="button" class="btn-link ob-skip" data-ob-skip="setup-plays-as">Skip this one</button>
+          <button type="button" class="btn-submit ob-next" data-ob-next data-for="setup-plays-as" hidden>Continue <i data-icon="arrow-right"></i></button>
         </div>
       </section>
 
@@ -202,7 +198,7 @@
             <span class="choice-ic"><i data-icon="users"></i></span><span class="choice-text"><strong>Mixed doubles</strong></span>
           </button>
           <button type="button" class="choice-card" data-field="setup-game-types" data-value="same" data-advance>
-            <span class="choice-ic"><i data-icon="user"></i></span><span class="choice-text"><strong>Men's or women's doubles</strong></span>
+            <span class="choice-ic" id="ob-same-icon"><i data-icon="user"></i></span><span class="choice-text"><strong id="ob-same-label">Same-gender doubles</strong></span>
           </button>
           <button type="button" class="choice-card" data-field="setup-game-types" data-value="both">
             <span class="choice-ic"><i data-icon="infinity"></i></span><span class="choice-text"><strong>All-rounder</strong><small>I play them all</small></span>
@@ -214,12 +210,11 @@
           <div class="chip-row">
             <button type="button" class="pill-chip" data-field="setup-game-priority" data-value="">No preference</button>
             <button type="button" class="pill-chip" data-field="setup-game-priority" data-value="mixed">Mixed</button>
-            <button type="button" class="pill-chip" data-field="setup-game-priority" data-value="same">Men's / women's</button>
+            <button type="button" class="pill-chip" data-field="setup-game-priority" data-value="same" id="ob-same-chip">Same-gender</button>
           </div>
         </div>
         <div class="ob-actions">
-          <button type="button" class="btn-submit ob-next" data-ob-next id="ob-games-next" hidden>Continue <i data-icon="arrow-right"></i></button>
-          <button type="button" class="btn-link ob-skip" data-ob-skip="setup-game-types">Skip this one</button>
+          <button type="button" class="btn-submit ob-next" data-ob-next data-for="setup-game-types" hidden>Continue <i data-icon="arrow-right"></i></button>
         </div>
       </section>
 
@@ -242,7 +237,7 @@
           </button>
         </div>
         <div class="ob-actions">
-          <button type="button" class="btn-link ob-skip" data-ob-skip="setup-play-style">Skip this one</button>
+          <button type="button" class="btn-submit ob-next" data-ob-next data-for="setup-play-style" hidden>Continue <i data-icon="arrow-right"></i></button>
         </div>
       </section>
 
