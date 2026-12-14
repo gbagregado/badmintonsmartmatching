@@ -1,6 +1,6 @@
 // Bump CACHE_VERSION when the precache list changes. App files are fetched
 // network-first, so normal deploys reach players without a bump.
-const CACHE_VERSION = 'v10';
+const CACHE_VERSION = 'v11';
 const CACHE_NAME = `badminton-player-${CACHE_VERSION}`;
 const ASSETS = [
   '/player/',

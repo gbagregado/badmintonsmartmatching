@@ -1612,13 +1612,13 @@ const PlayerApp = (() => {
           <div class="members-only-text">Joining the queue from the app is for members during this session. The queue master can still add you.</div>
           <div class="action-btn-row">
             <button class="btn-action btn-join" disabled>${ic('hand')} Join queue</button>
-            <button class="btn-action btn-set" onclick="PlayerApp.openSetRequestModal()">${ic('target')} Request a set</button>
+            <button class="btn-action btn-set" onclick="PlayerApp.openSetRequestModal()">${ic('target')} Request a set${isWalkIn() ? ` ${lockTag()}` : ''}</button>
           </div>
           <button class="btn-member-cta" onclick="PlayerApp.openOffer()">${ic('star')} See membership</button>
         </div>`
       : `<div class="action-btn-row">
           <button class="btn-action btn-join" onclick="PlayerApp.requestJoinQueue()">${ic('hand')} Join queue</button>
-          <button class="btn-action btn-set" onclick="PlayerApp.openSetRequestModal()">${ic('target')} Request a set</button>
+          <button class="btn-action btn-set" onclick="PlayerApp.openSetRequestModal()">${ic('target')} Request a set${isWalkIn() ? ` ${lockTag()}` : ''}</button>
         </div>`;
 
     // A session is on and I'm not in it yet (QR scan or opening the app): one tap to join
@@ -1750,6 +1750,7 @@ const PlayerApp = (() => {
 
   function openSetRequestModal() {
     if (!linkedId) return toast('Account not linked yet.');
+    if (isWalkIn()) return openOffer(); // members' perk
     if (!PlayerCloud.ready()) return toast('No connection. Try again.');
     _setReq = { step: 1, partner: null, opp1: null, opp2: null };
     renderSetModal();
@@ -2034,6 +2035,7 @@ const PlayerApp = (() => {
     const peakHour    = PlayerTips.getPeakHour(linkedId, myMatches);
 
     const calNote = profile?.weightKg ? '' : '<span class="cal-note">*estimated (no weight entered)</span>';
+    const walkIn = isWalkIn();
 
     el.innerHTML = `
       <div class="tab-scroll">
@@ -2050,31 +2052,47 @@ const PlayerApp = (() => {
             <div class="stat-row"><span>Games</span><strong>${todayMatches.length}</strong></div>
             <div class="stat-row"><span>W / L</span><strong>${todayWins} / ${todayMatches.length - todayWins}</strong></div>
             <div class="stat-row"><span>Time</span><strong>${todayMins} min</strong></div>
-            <div class="stat-row"><span>Calories</span><strong>~${todayCal} kcal</strong>${calNote}</div>
+            <div class="stat-row"><span>Calories</span>${walkIn ? lockedValue() : `<strong>~${todayCal} kcal</strong>${calNote}`}</div>
           </div>
           <div class="stats-block">
             <div class="stats-block-title">All Time</div>
             <div class="stat-row"><span>Games</span><strong>${totalMatches}</strong></div>
             <div class="stat-row"><span>Win rate</span><strong>${winRate}%</strong></div>
             <div class="stat-row"><span>Time</span><strong>${totalHours}h</strong></div>
-            <div class="stat-row"><span>Calories</span><strong>~${Math.round(totalCal/1000)}k kcal*</strong></div>
+            <div class="stat-row"><span>Calories</span>${walkIn ? lockedValue() : `<strong>~${Math.round(totalCal/1000)}k kcal*</strong>`}</div>
           </div>
         </div>
 
-        <div class="section-block">
-          <h4>Insights</h4>
+        ${walkIn ? `<div class="section-block">
+          <h4>${ic('sparkles')} Insights</h4>
+          ${lockedCard('users', 'Best partner, toughest opponent, peak hours', 'See who you play best with and when you play best.')}
+        </div>` : `<div class="section-block">
+          <h4>${ic('sparkles')} Insights</h4>
           ${bestPartner ? `<div class="insight-row">${ic('users')} Best partner: <strong>${esc(bestPartner.name)}</strong> (${bestPartner.wins}W/${bestPartner.games - bestPartner.wins}L together)</div>` : ''}
           ${toughOpp    ? `<div class="insight-row">${ic('swords')} Toughest opp: <strong>${esc(toughOpp.name)}</strong> (${toughOpp.wins}W/${toughOpp.losses}L vs them)</div>` : ''}
           ${peakHour    ? `<div class="insight-row">${ic('alarm-clock')} Peak hours: <strong>${peakHour}</strong></div>` : ''}
           ${!bestPartner && !toughOpp && !peakHour ? '<div class="empty-note">Play more games to unlock insights!</div>' : ''}
-        </div>
+        </div>`}
 
         ${buildMemberStats()}
       </div>`;
   }
 
   // ── Member perks: detailed play history ───────────────────
-  const WALKIN_HISTORY = 10; // games a walk-in sees in History
+  const WALKIN_HISTORY = 3; // games a walk-in sees in History
+
+  // ── Member locks ─────────────────────────────────────────
+  // Walk-ins (approved, membership known, not a member) see these as locked
+  // previews that open the club's membership offer.
+  const lockTag = () => `<span class="lock-tag">${ic('lock')} Members</span>`;
+  const lockedValue = () => `<button type="button" class="locked-val" onclick="PlayerApp.openOffer()">${lockTag()}</button>`;
+  function lockedCard(icon, title, text) {
+    return `<button type="button" class="locked-card" onclick="PlayerApp.openOffer()">
+      <span class="locked-card-ic">${ic(icon)}</span>
+      <span class="locked-card-body"><strong>${esc(title)}</strong><small>${esc(text)}</small></span>
+      ${lockTag()}
+    </button>`;
+  }
 
   function perksTeaser(lines) {
     return `<div class="section-block perk-teaser">
@@ -2213,7 +2231,7 @@ const PlayerApp = (() => {
       const result = m._won ? '<span class="result-w">W</span>' : m._lost ? '<span class="result-l">L</span>' : '<span class="result-d">—</span>';
       const score = (m.score_a != null && m.score_b != null) ? `${m.score_a}–${m.score_b}` : '?–?';
       const dur   = m._duration > 0 ? fmtDuration(m._duration) : '';
-      const cal   = m._cal > 0 ? `~${m._cal} kcal` : '';
+      const cal   = m._cal > 0 && !walkIn ? `~${m._cal} kcal` : '';
       const dateStr = fmtDate(m.ended_at || m.started_at);
       const timeStr = fmtTime(m.ended_at || m.started_at);
       const inA = (m.team_a||[]).includes(linkedId);
@@ -2240,7 +2258,7 @@ const PlayerApp = (() => {
 
     const more = myMatches.length - shown.length;
     const teaser = walkIn && more > 0
-      ? perksTeaser([['history', `All ${myMatches.length} of your games, grouped by visit`], ['users', 'Partner and opponent stats'], ['calendar', 'Month-by-month summary']])
+      ? perksTeaser([['history', `All ${myMatches.length} of your games, grouped by visit`], ['flame', 'Calories for every game'], ['users', 'Partner and opponent stats'], ['calendar', 'Month-by-month summary']])
       : '';
     el.innerHTML = `<div class="tab-scroll">
       ${member ? `<div class="member-section-label">${ic('star')} Full history</div>` : ''}
@@ -2257,16 +2275,23 @@ const PlayerApp = (() => {
     const tips = PlayerTips.generateTips(playerData, myMatches, myMatches);
     const badges = PlayerTips.getBadges(playerData || {}, myMatches);
 
-    const tipsHtml = tips.length
+    const walkIn = isWalkIn();
+    const earnedCount = badges.filter(b => b.earned).length;
+    const tipsHtml = walkIn
+      ? lockedCard('lightbulb', tips.length ? `${tips.length} personal tip${tips.length === 1 ? '' : 's'} ready for you` : 'Personal coaching tips',
+          'Advice based on your streaks, form and level — for members.')
+      : tips.length
       ? tips.map(t => `<div class="tip-card ${t.type}">
           <div class="tip-icon">${ic(t.icon)}</div>
           <div><div class="tip-title">${esc(t.title)}</div><div class="tip-text">${esc(t.text)}</div></div>
         </div>`).join('')
       : '<div class="empty-note">Play some matches to get personalized tips!</div>';
 
+    // Walk-ins see what they've earned, greyed out until they join
     const badgesHtml = badges.map(b => `
-      <div class="badge-card ${b.earned ? 'earned' : 'locked'}">
+      <div class="badge-card ${b.earned ? (walkIn ? 'earned member-locked' : 'earned') : 'locked'}">
         <div class="badge-icon">${ic(b.earned ? b.icon : 'lock')}</div>
+        ${b.earned && walkIn ? `<span class="badge-lock">${ic('lock')}</span>` : ''}
         <div class="badge-label">${esc(b.label)}</div>
         <div class="badge-desc">${esc(b.desc)}</div>
       </div>`).join('');
@@ -2279,6 +2304,8 @@ const PlayerApp = (() => {
         </div>
         <div class="section-block">
           <h4>${ic('award')} Badges</h4>
+          ${walkIn && earnedCount ? `<button type="button" class="badge-unlock-note" onclick="PlayerApp.openOffer()">
+            ${ic('star')} You've earned ${earnedCount} badge${earnedCount === 1 ? '' : 's'} — become a member to unlock ${earnedCount === 1 ? 'it' : 'them'}</button>` : ''}
           <div class="badges-grid">${badgesHtml}</div>
         </div>
       </div>`;

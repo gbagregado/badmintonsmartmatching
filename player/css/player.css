@@ -839,3 +839,37 @@ h4 .ic { color: var(--accent); margin-right: 4px; }
   .ob-step.from-right, .ob-step.from-left, .ob-art, .slide-in, .pop-in, .pending-icon .ic,
   .choice-card.selected .choice-ic, .letter-chip.selected, .ob-avatar.has-name { animation: none !important; }
 }
+
+/* ── Member locks ─────────────────────────────────────────── */
+.lock-tag {
+  display: inline-flex; align-items: center; gap: 4px; flex-shrink: 0;
+  padding: 2px 8px; border-radius: 99px; font-size: .68rem; font-weight: 800; letter-spacing: .02em;
+  color: #1a1a2e; background: linear-gradient(135deg, #ffe08a, var(--warning));
+}
+.lock-tag .ic { width: .95em; height: .95em; vertical-align: 0; }
+.locked-val { background: none; padding: 0; }
+.locked-card {
+  width: 100%; display: flex; align-items: center; gap: 12px; text-align: left;
+  padding: 12px 14px; border-radius: 12px; color: var(--text);
+  background: repeating-linear-gradient(135deg, rgba(253,203,110,.05) 0 10px, rgba(253,203,110,.09) 10px 20px);
+  border: 1px dashed rgba(253,203,110,.45);
+}
+.locked-card-ic { width: 38px; height: 38px; border-radius: 10px; display: grid; place-items: center; flex-shrink: 0;
+  background: rgba(253,203,110,.14); color: var(--warning); }
+.locked-card-ic .ic { width: 20px; height: 20px; vertical-align: 0; }
+.locked-card-body { flex: 1; display: flex; flex-direction: column; gap: 2px; }
+.locked-card-body strong { font-size: .88rem; }
+.locked-card-body small { font-size: .76rem; color: var(--text-muted); line-height: 1.35; }
+.btn-set .lock-tag { margin-left: 2px; }
+.badge-card { position: relative; }
+.badge-card.member-locked { opacity: .75; }
+.badge-card.member-locked .badge-icon { filter: grayscale(1); opacity: .6; box-shadow: none; }
+.badge-lock { position: absolute; top: 6px; right: 6px; width: 20px; height: 20px; border-radius: 50%;
+  display: grid; place-items: center; color: #1a1a2e; background: var(--warning); }
+.badge-lock .ic { width: 12px; height: 12px; vertical-align: 0; }
+.badge-unlock-note {
+  width: 100%; margin-bottom: 10px; padding: 10px 12px; border-radius: 10px; text-align: left;
+  font-size: .8rem; font-weight: 700; color: var(--warning);
+  background: rgba(253,203,110,.08); border: 1px solid rgba(253,203,110,.3);
+  display: flex; align-items: center; gap: 6px;
+}
