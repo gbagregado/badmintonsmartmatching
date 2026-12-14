@@ -24,7 +24,18 @@ const PlayerApp = (() => {
   // ── Match request state ──
   let myMatchRequest  = null;  // outgoing match request I created
   let pendingInvites  = [];    // invites sent to me
-  let myExclusions    = [];    // player IDs I've excluded
+  let myExclusions    = [];    // player IDs I asked not to be matched with (pending or approved)
+  let exclusionRows   = [];    // my requests: { excluded_player_id, reason, note, status, created_at }
+  let exclusionsAvailable = false; // false until the database has the request functions (006)
+  // ── Membership (006 — every part may be missing until the SQL is run) ──
+  let membershipAvailable = false; // my_membership answered: we know if this phone is a member
+  let membership  = null;          // { plan, starts_on, ends_on, active } — current, else the latest
+  let memberBadges = new Map();    // player_id → member_until, for the ⭐ next to names
+  let memberOffer = null;          // the owner's offer for walk-ins (cleaned), or null
+  let visitSummary = null;         // { sessions_attended, entrance_paid, member_price, games_played }
+  let upcomingSessions = null;     // planned sessions (null = unavailable)
+  let openSession = null;          // the club's session in progress
+  let _openSessionReadAt = 0;
   let inviteSub       = null;
   let matchReqSub     = null;
   let currency        = Money.DEFAULT_CURRENCY;
@@ -68,14 +79,36 @@ const PlayerApp = (() => {
     M: "Men's side", F: "Women's side", either: 'Either', undisclosed: 'Prefer not to say',
   };
 
-  /** Profiles saved before the doubles-side question: keep only what matching needs. */
+  const GAME_TYPE_LABEL = { mixed: 'Mixed doubles', same: "Men's or women's doubles" };
+  const PLAY_STYLE_LABEL = { friendly: 'Friendly', competitive: 'Competitive' };
+  const LEVEL_SOURCE_LABEL = { letters: 'You chose it', category: 'From the category you picked', quiz: 'From the level quiz' };
+  const SESSION_KIND_LABEL = { open: 'Open play', members: 'Members only', tournament: 'Small tournament', clinic: 'Clinic', other: 'Other' };
+  const EXCLUSION_REASONS = { level: 'Level gap', style: 'Playing style', safety: 'Safety concern', other: 'Other' };
+  const EXCLUSION_STATUS = { pending: 'Sent to the queue master', approved: 'Being taken into account', declined: 'Not applied' };
+  const EXCLUSION_DISCLAIMER = 'This is about the game, not the person. Your queue master will consider your request, '
+    + "but it can't always be granted — the queue, levels and numbers on the night come first. "
+    + 'Only your queue master sees your request and reason; the other player is never told.';
+
+  /**
+   * Profiles saved by older versions: the doubles side replaced gender, and
+   * the level now records how it was chosen. Play preferences are optional,
+   * so profiles without them need nothing.
+   */
   function migrateProfile(p) {
-    if (!p || 'playsAs' in p) return p;
-    const g = String(p.gender || '').toLowerCase();
-    const { gender, ...rest } = p;
-    const migrated = { ...rest, playsAs: g === 'male' ? 'M' : g === 'female' ? 'F' : g ? 'undisclosed' : '' };
-    localStorage.setItem('playerProfile', JSON.stringify(migrated));
-    return migrated;
+    if (!p || typeof p !== 'object') return null;
+    let out = p;
+    if (!('playsAs' in out)) {
+      const g = String(out.gender || '').toLowerCase();
+      const { gender, ...rest } = out;
+      out = { ...rest, playsAs: g === 'male' ? 'M' : g === 'female' ? 'F' : g ? 'undisclosed' : '' };
+    }
+    if (!out.levelSource && out.skillLevel) out = { ...out, levelSource: 'letters' };
+    if ('gameTypes' in out && out.gameTypes !== null && !PlayerCloud.gameTypesForCloud(out.gameTypes)) {
+      const { gameTypes, ...rest } = out;
+      out = rest;
+    }
+    if (out !== p) localStorage.setItem('playerProfile', JSON.stringify(out));
+    return out;
   }
 
   /** Send this phone's doubles side to the current club's player list. */
@@ -83,6 +116,166 @@ const PlayerApp = (() => {
     if (!linkedId || !PlayerCloud.ready()) return;
     const ok = await PlayerCloud.setPlaysAs(deviceId, profile?.playsAs);
     if (ok && playerData) playerData.gender = PlayerCloud.playsAsForCloud(profile?.playsAs);
+  }
+
+  const hasPlayPrefs = p => !!(PlayerCloud.gameTypesForCloud(p?.gameTypes)
+    || PlayerCloud.gamePriorityForCloud(p) || PlayerCloud.playStyleForCloud(p?.playStyle));
+  const playSyncedKey = () => `bqm-play-synced:${club.id}`;
+
+  /**
+   * First time linked in this club: fill in the doubles side and play
+   * preferences only where the club's player row has none. Never overwrite
+   * them on load — the queue master may have corrected them.
+   */
+  async function fillPlayProfileOnLink(d) {
+    const hasCols = 'game_types' in d;
+    const clubHasPrefs = d.game_types != null || !!d.game_priority || !!d.play_style;
+    if (hasCols && !localStorage.getItem(playSyncedKey())) {
+      if (clubHasPrefs || !hasPlayPrefs(profile)) {
+        localStorage.setItem(playSyncedKey(), '1'); // nothing to fill in, now or later
+      } else {
+        const fields = {
+          playsAs: d.gender || PlayerCloud.playsAsForCloud(profile?.playsAs),
+          gameTypes: profile.gameTypes, gamePriority: profile.gamePriority, playStyle: profile.playStyle,
+        };
+        const res = await PlayerCloud.setPlayProfile(deviceId, fields);
+        if (res.ok) {
+          localStorage.setItem(playSyncedKey(), '1');
+          d.gender = fields.playsAs || null;
+          if (res.full) {
+            d.game_types = PlayerCloud.gameTypesForCloud(fields.gameTypes);
+            d.game_priority = PlayerCloud.gamePriorityForCloud(fields);
+            d.play_style = PlayerCloud.playStyleForCloud(fields.playStyle);
+          }
+        }
+        return;
+      }
+    }
+    if (!d.gender && PlayerCloud.playsAsForCloud(profile?.playsAs)) syncPlaysAs();
+  }
+
+  /** After an approved player edits their profile: send what changed, keep the rest as the club has it. */
+  async function savePlayProfile(prev) {
+    const C = PlayerCloud;
+    const sideChanged  = C.playsAsForCloud(prev?.playsAs) !== C.playsAsForCloud(profile.playsAs);
+    const typesChanged = String(C.gameTypesForCloud(prev?.gameTypes)) !== String(C.gameTypesForCloud(profile.gameTypes));
+    const prioChanged  = C.gamePriorityForCloud(prev) !== C.gamePriorityForCloud(profile);
+    const styleChanged = C.playStyleForCloud(prev?.playStyle) !== C.playStyleForCloud(profile.playStyle);
+    if (!sideChanged && !typesChanged && !prioChanged && !styleChanged) return;
+    const d = playerData;
+    if (!d || !('game_types' in d)) {        // database without play preferences yet
+      if (sideChanged) await syncPlaysAs();
+      return;
+    }
+    const fields = {
+      playsAs: sideChanged ? C.playsAsForCloud(profile.playsAs) : (d.gender || null),
+      gameTypes: typesChanged ? profile.gameTypes : d.game_types,
+      gamePriority: typesChanged || prioChanged ? profile.gamePriority : d.game_priority,
+      playStyle: styleChanged ? profile.playStyle : d.play_style,
+    };
+    const res = await C.setPlayProfile(deviceId, fields);
+    if (!res.ok) { toast("Saved on your phone. Couldn't update the club yet — try again later."); return; }
+    d.gender = fields.playsAs;
+    if (res.full) {
+      d.game_types = C.gameTypesForCloud(fields.gameTypes);
+      d.game_priority = C.gamePriorityForCloud(fields);
+      d.play_style = C.playStyleForCloud(fields.playStyle);
+    }
+  }
+
+  // ── Membership helpers ────────────────────────────────────
+  const isMember = () => !!membership?.active || (!!linkedId && memberBadges.has(linkedId));
+  /** A linked player we know is not a member (feature available). */
+  const isWalkIn = () => !!linkedId && membershipAvailable && !isMember();
+  const memberUntil = () => (membership?.active ? membership.ends_on : null) || memberBadges.get(linkedId) || null;
+
+  function memberStar(id) {
+    return memberBadges.has(id) ? '<span class="member-star" title="Member" aria-label="Member">⭐</span>' : '';
+  }
+  function nameHtml(id) { return esc(playerName(id)) + memberStar(id); }
+  function teamHtml(ids) { return (ids || []).map(nameHtml).join(' &amp; '); }
+
+  /** '2027-06-30' → "Jun 30, 2027" */
+  function fmtDay(dateStr) {
+    const d = PlayerStats.parseDate(dateStr);
+    return d ? d.toLocaleDateString([], { month: 'short', day: 'numeric', year: 'numeric' }) : '';
+  }
+
+  const offerKey = () => `bqm-offer-dismissed:${club.id}`;
+  const OFFER_SNOOZE_MS = 3 * 86400000;
+  function offerSnoozed() {
+    const t = Number(localStorage.getItem(offerKey())) || 0;
+    return Date.now() < t + OFFER_SNOOZE_MS;
+  }
+
+  function dismissOffer() {
+    localStorage.setItem(offerKey(), String(Date.now()));
+    renderQueueTab();
+  }
+
+  /** Go to the membership card in the profile tab (or explain, if the club hasn't written an offer). */
+  function openOffer() {
+    switchTab('profile');
+    requestAnimationFrame(() => {
+      const card = document.getElementById('member-offer-card');
+      if (card) card.scrollIntoView({ behavior: 'smooth', block: 'start' });
+      else Dialog.alert({ title: '⭐ Membership', message: 'Ask your queue master how to become a member of the club.' });
+    });
+  }
+
+  /** The owner's offer: headline, perks, plan prices, how to join. */
+  function offerHtml(o) {
+    return `
+      <div class="member-banner-title">⭐ ${esc(o.headline || 'Become a member')}</div>
+      ${o.perks.length ? `<ul class="member-perks">${o.perks.map(p => `<li>${esc(p)}</li>`).join('')}</ul>` : ''}
+      ${o.plans.length ? `<div class="member-plans">${o.plans.map(p => `<span class="member-plan">${esc(p.name)}${
+        p.price != null ? ` · <strong>${esc(Money.format(p.price, currency))}</strong>` : ''}</span>`).join('')}</div>` : ''}
+      ${o.how_to_join ? `<div class="member-how">${esc(o.how_to_join)}</div>` : ''}`;
+  }
+
+  function savingsHtml(pitch) {
+    return `
+      <div class="member-banner-title">⭐ You paid ${esc(Money.format(pitch.paid, currency))} in entrance over the last 60 days (${pitch.visits} visits).</div>
+      <div class="member-banner-text">Members would have paid ${esc(Money.format(pitch.memberPrice, currency))}.</div>`;
+  }
+
+  /** One banner at the top of the queue tab, for walk-ins only. */
+  function buildMemberBanner() {
+    if (!isWalkIn() || offerSnoozed()) return '';
+    const pitch = PlayerStats.memberPitch(visitSummary, memberOffer);
+    if (!pitch) return '';
+    return `<div class="member-banner">
+      ${pitch.type === 'savings' ? savingsHtml(pitch) : offerHtml(memberOffer)}
+      <div class="member-banner-actions">
+        <button class="btn-member-cta" onclick="PlayerApp.openOffer()">⭐ See membership</button>
+        <button class="btn-member-later" onclick="PlayerApp.dismissOffer()">Not now</button>
+      </div>
+    </div>`;
+  }
+
+  /** Membership card in the profile tab, for walk-ins only. */
+  function buildOfferCard() {
+    if (!isWalkIn()) return '';
+    const pitch = PlayerStats.memberPitch(visitSummary, memberOffer);
+    if (!memberOffer && pitch?.type !== 'savings') return '';
+    return `<div class="section-block member-offer-card" id="member-offer-card">
+      ${memberOffer ? offerHtml(memberOffer)
+        : '<div class="member-banner-title">⭐ Become a member</div><div class="member-how">Ask your queue master how to join.</div>'}
+      ${pitch?.type === 'savings' ? `<div class="member-savings">💡 Over the last 60 days you paid ${esc(Money.format(pitch.paid, currency))} in entrance for ${pitch.visits} visits — members would have paid ${esc(Money.format(pitch.memberPrice, currency))}.</div>` : ''}
+    </div>`;
+  }
+
+  function setExclusions(r) {
+    exclusionsAvailable = !!r?.available;
+    exclusionRows = r?.rows || [];
+    myExclusions = exclusionRows.filter(e => e.status !== 'declined').map(e => e.excluded_player_id);
+  }
+
+  /** Re-read the open session at most once a minute (queue changes trigger it). */
+  function refreshOpenSession() {
+    if (Date.now() - _openSessionReadAt < 60000) return;
+    _openSessionReadAt = Date.now();
+    PlayerCloud.getOpenSession().then(d => { openSession = d; if (currentTab === 'queue') renderQueueTab(); });
   }
 
   function calories(durationMs) {
@@ -278,6 +471,8 @@ const PlayerApp = (() => {
     saveClubs();
     localStorage.removeItem(`linkedPlayerId:${clubId}`);
     localStorage.removeItem(`bqm-currency:${clubId}`);
+    localStorage.removeItem(`bqm-play-synced:${clubId}`);
+    localStorage.removeItem(`bqm-offer-dismissed:${clubId}`);
     if (localStorage.getItem(CURRENT_CLUB_KEY) === clubId) {
       if (clubs[0]) localStorage.setItem(CURRENT_CLUB_KEY, clubs[0].id);
       else localStorage.removeItem(CURRENT_CLUB_KEY);
@@ -308,23 +503,33 @@ const PlayerApp = (() => {
       PlayerCloud.getCurrency().then(c => {
         if (c) { currency = Money.normalize(c); localStorage.setItem(currencyKey(), currency); }
       }),
+      PlayerCloud.getMemberBadges().then(m => { memberBadges = m || new Map(); }),
+      PlayerCloud.getUpcomingSessions().then(d => { upcomingSessions = d; }),
+      PlayerCloud.getOpenSession().then(d => { openSession = d; _openSessionReadAt = Date.now(); }),
     ];
     if (linkedId) {
       jobs.push(PlayerCloud.getPlayer(linkedId).then(d => {
         playerData = d;
-        // First time linked here: fill in the doubles side if the club has none.
-        // (Never overwrite it on load — the QM may have corrected it.)
-        if (d && !d.gender && PlayerCloud.playsAsForCloud(profile?.playsAs)) syncPlaysAs();
+        // First time linked here: fill in the doubles side and play preferences
+        // if the club has none. (Never overwrite them on load — the QM may have corrected them.)
+        if (d) fillPlayProfileOnLink(d);
       }));
+      jobs.push(PlayerCloud.getMyMembership(deviceId).then(r => {
+        membershipAvailable = r.available;
+        membership = r.membership;
+      }));
+      jobs.push(PlayerCloud.getMemberOffer().then(o => { memberOffer = PlayerStats.cleanOffer(o); }));
+      jobs.push(PlayerCloud.getVisitSummary(deviceId, 60).then(s => { visitSummary = s; }));
       jobs.push(PlayerCloud.getPlayerMatches(linkedId).then(d => {
         myMatches = d.map(annotateMatch);
       }));
       jobs.push(PlayerCloud.getRatingHistory(linkedId).then(d => { ratingHistory = d; }));
       jobs.push(PlayerCloud.getMyMatchRequest(linkedId).then(d => { myMatchRequest = d; }));
       jobs.push(PlayerCloud.getMyInvites(linkedId).then(d => { pendingInvites = d; }));
-      jobs.push(PlayerCloud.getExclusions(linkedId).then(d => { myExclusions = d; }));
+      jobs.push(PlayerCloud.getExclusions(deviceId).then(setExclusions));
     }
     await Promise.allSettled(jobs);
+    updateProfileHeader();
     subscribeRealtime();
   }
 
@@ -340,6 +545,7 @@ const PlayerApp = (() => {
         }
         renderQueueTab();
       });
+      refreshOpenSession(); // a session starting or ending changes who can join
     });
     matchSub = PlayerCloud.subscribeMatches(() => {
       PlayerCloud.getActiveMatches().then(d => { activeMatches = d; renderQueueTab(); });
@@ -429,6 +635,124 @@ const PlayerApp = (() => {
   }
 
   // ── Profile Setup ─────────────────────────────────────────
+  // Level: three friendly ways (letters / category / quiz). The queue master
+  // confirms it after approval, and from then on it is theirs.
+  let levelState = { mode: null, category: null, quiz: [], quizShown: false, quizAccepted: null };
+
+  function renderLevelChooser() {
+    document.querySelectorAll('.level-mode-btn').forEach(b => {
+      b.classList.toggle('active', b.dataset.mode === levelState.mode);
+      b.setAttribute('aria-pressed', String(b.dataset.mode === levelState.mode));
+    });
+    for (const m of ['letters', 'category', 'quiz']) {
+      const panel = document.getElementById(`level-panel-${m}`);
+      if (panel) panel.hidden = levelState.mode !== m;
+    }
+    if (levelState.mode === 'category') renderLevelCategories();
+    if (levelState.mode === 'quiz') renderLevelQuiz();
+  }
+
+  function renderLevelCategories() {
+    const el = document.getElementById('level-categories');
+    if (!el) return;
+    const picked = levelState.category;
+    el.innerHTML = Levels.CATEGORIES.map(c => `
+      <button type="button" class="level-card ${picked === c.id ? 'selected' : ''}" data-cat="${esc(c.id)}" aria-pressed="${picked === c.id}">
+        <span class="level-card-title">${picked === c.id ? '✓ ' : ''}${esc(c.label)}</span>
+        <span class="level-card-desc">${esc(c.description)}</span>
+      </button>`).join('') + (picked
+      ? `<div class="level-pick-note">You'll start at <strong>${esc(Levels.describe(Levels.fromCategory(picked)))}</strong>. Your queue master fine-tunes it after watching you play.</div>`
+      : '');
+  }
+
+  function renderLevelQuiz() {
+    const el = document.getElementById('level-quiz');
+    if (!el) return;
+    const s = levelState;
+    if (s.quizAccepted) {
+      el.innerHTML = `<div class="quiz-result accepted">
+        <div>✓ Using <strong>${esc(Levels.describe(s.quizAccepted))}</strong></div>
+        <button type="button" class="btn-outline-sm" data-quiz-action="redo">Retake the quiz</button>
+      </div>`;
+      return;
+    }
+    if (s.quizShown) {
+      const level = Levels.fromQuiz(s.quiz);
+      const cat = Levels.categoryOf(level);
+      el.innerHTML = `<div class="quiz-result">
+        <div class="quiz-result-label">Suggested level</div>
+        <div class="quiz-result-level">${esc(Levels.describe(level))}</div>
+        ${cat ? `<div class="quiz-result-desc">${esc(cat.description)}</div>` : ''}
+        <div class="quiz-result-note">Just a starting point — your queue master confirms it after you play.</div>
+        <div class="quiz-result-actions">
+          <button type="button" class="btn-outline-sm" data-quiz-action="back">← Change my answers</button>
+          <button type="button" class="btn-quiz" data-quiz-action="accept">✓ Use this level</button>
+        </div>
+      </div>`;
+      return;
+    }
+    const answered = Levels.QUIZ.filter((_, i) => Number.isInteger(s.quiz[i])).length;
+    el.innerHTML = Levels.QUIZ.map((q, i) => `
+      <div class="quiz-q">
+        <div class="quiz-question">${i + 1}. ${esc(q.question)}</div>
+        <div class="quiz-answers">
+          ${q.answers.map((a, j) => `<button type="button" class="quiz-answer ${s.quiz[i] === j ? 'selected' : ''}"
+             data-q="${i}" data-a="${j}" aria-pressed="${s.quiz[i] === j}">${esc(a)}</button>`).join('')}
+        </div>
+      </div>`).join('') + `
+      <button type="button" class="btn-quiz" data-quiz-action="show" ${answered === Levels.QUIZ.length ? '' : 'disabled'}>
+        See my suggested level → <span class="quiz-count">${answered}/${Levels.QUIZ.length}</span>
+      </button>`;
+  }
+
+  /** { level, source } from the chooser, or null if not finished. */
+  function chosenLevel() {
+    const s = levelState;
+    if (s.mode === 'letters') {
+      const v = document.getElementById('setup-level')?.value;
+      return Levels.isLevel(v) ? { level: v, source: 'letters' } : null;
+    }
+    if (s.mode === 'category' && s.category) return { level: Levels.fromCategory(s.category), source: 'category' };
+    if (s.mode === 'quiz' && s.quizAccepted) return { level: s.quizAccepted, source: 'quiz' };
+    return null;
+  }
+
+  /** Edit profile: start the chooser where the player left it; read-only once approved. */
+  function prefillLevel() {
+    const linked = !!linkedId;
+    const choose = document.getElementById('level-choose');
+    const ro = document.getElementById('level-readonly');
+    if (choose) choose.hidden = linked;
+    if (ro) {
+      ro.hidden = !linked;
+      const lvl = playerData?.skill_level || profile?.skillLevel;
+      ro.innerHTML = linked
+        ? `<div class="level-readonly-value">${esc(Levels.describe(lvl))}</div>
+           <div class="level-readonly-note">🔒 Set by your queue master — ask them to change it.</div>`
+        : '';
+    }
+    if (linked || !profile) return;
+    const lvl = profile.skillLevel;
+    levelState = { mode: null, category: null, quiz: [], quizShown: false, quizAccepted: null };
+    if (profile.levelSource === 'category' && Levels.categoryOf(lvl)) {
+      levelState.mode = 'category';
+      levelState.category = Levels.categoryOf(lvl).id;
+    } else if (profile.levelSource === 'quiz' && Levels.isLevel(lvl)) {
+      levelState.mode = 'quiz';
+      levelState.quizAccepted = lvl;
+    } else if (Levels.isLevel(lvl)) {
+      levelState.mode = 'letters';
+      const sel = document.getElementById('setup-level');
+      if (sel) sel.value = lvl;
+    }
+    renderLevelChooser();
+  }
+
+  function syncGamePriorityRow() {
+    const row = document.getElementById('game-priority-row');
+    if (row) row.hidden = document.getElementById('setup-game-types')?.value !== 'both';
+  }
+
   function bindSetupForm() {
     const weightToggle = document.getElementById('weight-toggle');
     const weightRow = document.getElementById('weight-row');
@@ -438,31 +762,80 @@ const PlayerApp = (() => {
       });
     }
 
+    document.getElementById('setup-game-types')?.addEventListener('change', syncGamePriorityRow);
+
+    document.getElementById('level-group')?.addEventListener('click', e => {
+      const t = e.target.closest('button');
+      if (!t) return;
+      const s = levelState;
+      if (t.dataset.mode) { s.mode = t.dataset.mode; renderLevelChooser(); return; }
+      if (t.dataset.cat) { s.category = t.dataset.cat; renderLevelCategories(); return; }
+      if (t.dataset.q != null && t.dataset.a != null) {
+        s.quiz[Number(t.dataset.q)] = Number(t.dataset.a);
+        renderLevelQuiz();
+        return;
+      }
+      const act = t.dataset.quizAction;
+      if (!act) return;
+      if (act === 'show') s.quizShown = true;
+      if (act === 'back') s.quizShown = false;
+      if (act === 'accept') s.quizAccepted = Levels.fromQuiz(s.quiz);
+      if (act === 'redo') { s.quizAccepted = null; s.quizShown = false; }
+      renderLevelQuiz();
+    });
+    renderLevelChooser();
+
     document.getElementById('setup-form')?.addEventListener('submit', async e => {
       e.preventDefault();
       const weightInput = document.getElementById('setup-weight');
       const weightKg = weightInput?.value ? parseFloat(weightInput.value) : null;
+      const displayName = document.getElementById('setup-name').value.trim();
+      if (!displayName) return Dialog.alert({ title: 'Name required', message: 'Please enter your name so the queue master knows who you are.' });
 
-      const previousPlaysAs = profile?.playsAs || '';
-      profile = {
-        displayName: document.getElementById('setup-name').value.trim(),
+      // Once approved, the level is the queue master's
+      const qmLevel = linkedId ? (playerData?.skill_level || profile?.skillLevel) : null;
+      const level = qmLevel
+        ? { level: qmLevel, source: profile?.levelSource || 'letters' }
+        : chosenLevel();
+      if (!level?.level) {
+        return Dialog.alert({
+          title: 'Your level',
+          message: levelState.mode === 'quiz'
+            ? 'Answer the questions and tap "Use this level" — or pick another way.'
+            : levelState.mode === 'category'
+              ? 'Tap the category that sounds most like you.'
+              : 'Choose one of the three ways to set your level. There are no wrong answers — your queue master confirms it.',
+        });
+      }
+
+      const previous = profile ? { ...profile } : null;
+      const next = {
+        displayName,
         contact:     document.getElementById('setup-contact').value.trim(),
         playsAs:     document.getElementById('setup-plays-as').value, // '', 'M', 'F', 'either', 'undisclosed'
         weightKg,
-        skillLevel:  document.getElementById('setup-level').value,
+        skillLevel:  level.level,
+        levelSource: level.source,
+        playStyle:   document.getElementById('setup-play-style').value || null,
       };
-
-      if (!profile.displayName) return Dialog.alert({ title: 'Name required', message: 'Please enter your name so the queue master knows who you are.' });
+      // Games: one type, all-rounder (null, with an optional priority) or not answered (no key)
+      const games = document.getElementById('setup-game-types').value;
+      if (games === 'mixed' || games === 'same') {
+        next.gameTypes = [games];
+        next.gamePriority = null;
+      } else if (games === 'both') {
+        next.gameTypes = null;
+        next.gamePriority = document.getElementById('setup-game-priority').value || null;
+      }
+      profile = next;
 
       localStorage.setItem('playerProfile', JSON.stringify(profile));
       updateProfileHeader();
 
-      // Editing the profile of an approved player: nothing to register,
-      // but a changed doubles side goes to the queue master's player list
+      // Editing the profile of an approved player: nothing to register, but a
+      // changed doubles side or play preference goes to the queue master's player list
       if (linkedId) {
-        if (PlayerCloud.playsAsForCloud(previousPlaysAs) !== PlayerCloud.playsAsForCloud(profile.playsAs)) {
-          await syncPlaysAs();
-        }
+        await savePlayProfile(previous);
         showScreen('screen-main');
         switchTab('profile');
         return;
@@ -525,8 +898,8 @@ const PlayerApp = (() => {
 
     // Active courts
     const courtsHtml = activeMatches.map(m => {
-      const teamA = (m.team_a||[]).map(playerName).join(' & ');
-      const teamB = (m.team_b||[]).map(playerName).join(' & ');
+      const teamA = teamHtml(m.team_a);
+      const teamB = teamHtml(m.team_b);
       const elapsed = fmtDuration(Date.now() - new Date(m.started_at));
       const hasMe = linkedId && ((m.team_a||[]).includes(linkedId) || (m.team_b||[]).includes(linkedId));
       const courtLabel = m.court_id ? m.court_id.replace('court-', 'Court ') : 'Court';
@@ -536,9 +909,9 @@ const PlayerApp = (() => {
           <span class="court-time">${elapsed}</span>
         </div>
         <div class="court-teams">
-          <span>${esc(teamA)}</span>
+          <span>${teamA}</span>
           <span class="vs-sep">vs</span>
-          <span>${esc(teamB)}</span>
+          <span>${teamB}</span>
         </div>
         ${hasMe ? '<div class="my-court-badge">You are playing!</div>' : ''}
       </div>`;
@@ -579,7 +952,7 @@ const PlayerApp = (() => {
         const wait = fmtDuration(Date.now() - new Date(r.queued_at));
         queueHtml += `<div class="queue-row ${isMe ? 'queue-row-me' : ''}">
           <span class="q-pos">${i + 1}</span>
-          <span class="q-name">${esc(p?.name || '?')}${isMe ? ' <span class="you-badge">YOU</span>' : ''}</span>
+          <span class="q-name">${esc(p?.name || '?')}${memberStar(r.player_id)}${isMe ? ' <span class="you-badge">YOU</span>' : ''}</span>
           <span class="q-level">${esc(p?.skill_level || '?')}</span>
           <span class="q-wait">${wait}</span>
         </div>`;
@@ -638,10 +1011,28 @@ const PlayerApp = (() => {
       </div>`;
     }
 
+    // Members-only session in progress: walk-ins can't ask to join from the app
+    const membersOnlyBlocked = !!openSession?.members_only && isWalkIn();
+    const joinButtonsHtml = membersOnlyBlocked
+      ? `<div class="members-only-notice">
+          <div class="members-only-title">⭐ ${esc(openSession.name || 'This session')} is for members only</div>
+          <div class="members-only-text">Joining the queue from the app is for members during this session. The queue master can still add you.</div>
+          <div class="action-btn-row">
+            <button class="btn-action btn-join" disabled>✋ Join Queue</button>
+            <button class="btn-action btn-set" onclick="PlayerApp.openSetRequestModal()">🎯 Request a Set</button>
+          </div>
+          <button class="btn-member-cta" onclick="PlayerApp.openOffer()">⭐ See membership</button>
+        </div>`
+      : `<div class="action-btn-row">
+          <button class="btn-action btn-join" onclick="PlayerApp.requestJoinQueue()">✋ Join Queue</button>
+          <button class="btn-action btn-set" onclick="PlayerApp.openSetRequestModal()">🎯 Request a Set</button>
+        </div>`;
+
     el.innerHTML = `
       <div class="tab-scroll">
         ${inviteBannersHtml}
         ${myReqHtml}
+        ${buildMemberBanner()}
         ${inMatch ? `
           <div class="status-banner playing">
             🎾 You are currently playing!
@@ -673,15 +1064,61 @@ const PlayerApp = (() => {
           ${pendingQueueReq
             ? `<div class="pending-queue-notice">⏳ Queue request sent — waiting for queue master…</div>`
             : !inQueue && !inMatch && !myMatchRequest
-              ? `<div class="action-btn-row">
-                  <button class="btn-action btn-join" onclick="PlayerApp.requestJoinQueue()">✋ Join Queue</button>
-                  <button class="btn-action btn-set" onclick="PlayerApp.openSetRequestModal()">🎯 Request a Set</button>
-                </div>`
+              ? joinButtonsHtml
               : inQueue
                 ? `<button class="btn-action btn-leave" onclick="PlayerApp.requestLeaveQueue()">🚪 Request to Leave Queue</button>`
                 : ''}
         </div>
+
+        ${buildUpcomingSessions()}
       </div>`;
+  }
+
+  /** "Today" / "Tomorrow" / "Sat, Dec 20" for a coming date. */
+  function fmtComingDay(ts) {
+    const d = new Date(ts);
+    const today = new Date(); today.setHours(0, 0, 0, 0);
+    const day = new Date(d); day.setHours(0, 0, 0, 0);
+    const diff = Math.round((day - today) / 86400000);
+    if (diff === 0) return 'Today';
+    if (diff === 1) return 'Tomorrow';
+    return d.toLocaleDateString([], { weekday: 'short', month: 'short', day: 'numeric' });
+  }
+
+  /** Sessions the owner planned for the next two weeks. */
+  function buildUpcomingSessions() {
+    if (!upcomingSessions?.length) return '';
+    const walkIn = isWalkIn();
+    const rows = upcomingSessions.map(s => {
+      const time = fmtTime(s.starts_at) + (s.ends_at ? `–${fmtTime(s.ends_at)}` : '');
+      const fee = Number(s.entrance_fee) || 0;
+      const memberFee = s.member_entrance_fee != null ? Number(s.member_entrance_fee) : null;
+      const price = (fee > 0 ? `Entrance ${Money.format(fee, currency)}` : 'Free entrance')
+        + (memberFee != null && memberFee !== fee ? ` · Members ${Money.format(memberFee, currency)}` : '');
+      const kindLabel = SESSION_KIND_LABEL[s.kind] || SESSION_KIND_LABEL.other;
+      const showKind = !(s.members_only && s.kind === 'members');
+      return `<div class="session-row">
+        <div class="session-when">
+          <div class="session-day">${esc(fmtComingDay(s.starts_at))}</div>
+          <div class="session-time">${esc(time)}</div>
+        </div>
+        <div class="session-info">
+          <div class="session-title">${esc(s.title)}</div>
+          <div class="session-tags">
+            ${showKind ? `<span class="session-kind">${esc(kindLabel)}</span>` : ''}
+            ${s.members_only ? '<span class="session-members">⭐ Members only</span>' : ''}
+          </div>
+          <div class="session-price">${esc(price)}</div>
+          ${s.members_only && walkIn
+            ? '<button class="session-members-link" onclick="PlayerApp.openOffer()">Members only — become a member to join</button>'
+            : ''}
+        </div>
+      </div>`;
+    }).join('');
+    return `<div class="section-block">
+      <h4>📅 Upcoming sessions</h4>
+      ${rows}
+    </div>`;
   }
 
   function estimateAvgMatchMs() {
@@ -736,7 +1173,7 @@ const PlayerApp = (() => {
       return `<div class="set-player-item ${sel ? 'selected' : ''} ${disabled ? 'disabled' : ''}"
         onclick="PlayerApp._setPickPlayer('${uid(p.id)}','${role}')">
         <span class="set-player-avatar">${esc(p.name.charAt(0).toUpperCase())}</span>
-        <span class="set-player-name">${esc(p.name)}</span>
+        <span class="set-player-name">${esc(p.name)}${memberStar(p.id)}</span>
         <span class="set-player-level">${esc(p.skill_level || '?')}</span>
         ${sel ? '<span class="set-player-check">✓</span>' : ''}
       </div>`;
@@ -872,6 +1309,13 @@ const PlayerApp = (() => {
     }
     if (!linkedId) {
       Dialog.alert({ title: 'Not approved yet', message: 'Your account is not linked yet. Wait for the queue master to approve your registration first.' });
+      return;
+    }
+    if (openSession?.members_only && isWalkIn()) {
+      Dialog.alert({
+        title: 'Members-only session',
+        message: 'Joining the queue from the app is for members during this session. Ask the queue master — they can still add you.',
+      });
       return;
     }
     const alreadyInQueue = queueRows.some(r => r.player_id === linkedId);
@@ -1018,6 +1462,100 @@ const PlayerApp = (() => {
           ${peakHour    ? `<div class="insight-row">⏰ Peak hours: <strong>${peakHour}</strong></div>` : ''}
           ${!bestPartner && !toughOpp && !peakHour ? '<div class="empty-note">Play more games to unlock insights!</div>' : ''}
         </div>
+
+        ${buildMemberStats()}
+      </div>`;
+  }
+
+  // ── Member perks: detailed play history ───────────────────
+  const WALKIN_HISTORY = 10; // games a walk-in sees in History
+
+  function perksTeaser(lines) {
+    return `<div class="section-block perk-teaser">
+      <h4>⭐ Members see more</h4>
+      <ul class="perk-list">${lines.map(l => `<li>${esc(l)}</li>`).join('')}</ul>
+      <button class="btn-member-cta" onclick="PlayerApp.openOffer()">⭐ See membership</button>
+    </div>`;
+  }
+
+  const winLoss = s => `${s.wins}W / ${s.losses}L`;
+  function personTable(rows) {
+    return `<div class="perk-table">
+      <div class="perk-tr perk-th"><span>Player</span><span>Games</span><span>W / L</span><span>Win %</span></div>
+      ${rows.map(r => `<div class="perk-tr">
+        <span class="perk-name">${nameHtml(r.id)}</span><span>${r.games}</span><span>${winLoss(r)}</span><span>${r.winPct}%</span>
+      </div>`).join('')}
+    </div>`;
+  }
+
+  function monthLabel(key) {
+    const [y, m] = key.split('-').map(Number);
+    return new Date(y, m - 1, 1).toLocaleDateString([], { month: 'long', year: 'numeric' });
+  }
+
+  /** Richer stats for members; a locked teaser for walk-ins; nothing if membership is unknown. */
+  function buildMemberStats() {
+    if (!linkedId) return '';
+    if (!isMember()) {
+      return isWalkIn() ? perksTeaser([
+        '🤝 Your win % with every partner, and your best partner',
+        '⚔️ Who you face most, and your toughest opponent',
+        '📈 Your rating trend over time',
+        '📅 Month by month: games, wins and calories',
+        '🏟 Every visit broken down',
+        '🕐 Your full game history',
+      ]) : '';
+    }
+    if (!myMatches.length) {
+      return `<div class="section-block"><h4>⭐ Member stats</h4><div class="empty-note">Play a few games and your detailed stats show up here.</div></div>`;
+    }
+    const partners = PlayerStats.partnerStats(linkedId, myMatches);
+    const opponents = PlayerStats.opponentStats(linkedId, myMatches);
+    const best = PlayerStats.bestPartner(partners);
+    const tough = PlayerStats.toughestOpponent(opponents);
+    const months = PlayerStats.monthly(linkedId, myMatches);
+    const days = PlayerStats.byDay(linkedId, myMatches).slice(0, 12);
+    const trend = PlayerStats.ratingTrend(ratingHistory);
+
+    const trendHtml = trend && trend.points >= 2 ? `<div class="section-block">
+        <h4>📈 Rating trend</h4>
+        <div class="stat-row"><span>Then → now</span><strong>${trend.start} → ${trend.now} (${trend.change >= 0 ? '+' : ''}${trend.change})</strong></div>
+        <div class="stat-row"><span>Peak</span><strong>${trend.peak}</strong></div>
+        <div class="stat-row"><span>Lowest</span><strong>${trend.low}</strong></div>
+        <div class="stat-row"><span>Rated games</span><strong>${trend.points}</strong></div>
+      </div>` : '';
+
+    return `
+      <div class="member-section-label">⭐ Member stats</div>
+      ${trendHtml}
+      <div class="section-block">
+        <h4>🤝 Partners</h4>
+        ${best ? `<div class="insight-row">Best partner: <strong>${nameHtml(best.id)}</strong> — ${best.winPct}% over ${best.games} games</div>` : ''}
+        ${partners.length ? personTable(partners.slice(0, 8)) : '<div class="empty-note">No doubles partners yet.</div>'}
+      </div>
+      <div class="section-block">
+        <h4>⚔️ Opponents</h4>
+        ${tough ? `<div class="insight-row">Toughest: <strong>${nameHtml(tough.id)}</strong> — you win ${tough.winPct}% (${winLoss(tough)})</div>` : ''}
+        ${opponents.length ? personTable(opponents.slice(0, 8)) : '<div class="empty-note">No opponents yet.</div>'}
+      </div>
+      <div class="section-block">
+        <h4>📅 Month by month</h4>
+        <div class="perk-table">
+          <div class="perk-tr perk-th"><span>Month</span><span>Games</span><span>W / L</span><span>kcal</span></div>
+          ${months.map(m => `<div class="perk-tr">
+            <span>${esc(monthLabel(m.key))}</span><span>${m.games}</span><span>${winLoss(m)}</span><span>~${m.calories}</span>
+          </div>`).join('')}
+        </div>
+      </div>
+      <div class="section-block">
+        <h4>🏟 Visits</h4>
+        ${days.map(d => `<div class="visit-row">
+          <div class="visit-head">
+            <strong>${esc(fmtDay(d.key))}</strong>
+            <span class="hist-meta">${d.games} games · ${winLoss(d)} · ${d.minutes} min · ~${d.calories} kcal</span>
+          </div>
+          ${d.partners.length ? `<div class="visit-partners">With ${d.partners.map(nameHtml).join(', ')}</div>` : ''}
+        </div>`).join('')}
       </div>`;
   }
 
@@ -1058,9 +1596,14 @@ const PlayerApp = (() => {
       return;
     }
 
-    const rows = myMatches.slice(0, 50).map(m => {
-      const teamA = (m.team_a||[]).map(playerName).join(' & ');
-      const teamB = (m.team_b||[]).map(playerName).join(' & ');
+    // Members: the full history (grouped by visit); walk-ins: the latest games
+    const member = isMember();
+    const walkIn = isWalkIn();
+    const shown = member ? myMatches : myMatches.slice(0, walkIn ? WALKIN_HISTORY : 50);
+    let lastDay = null;
+    const rows = shown.map(m => {
+      const teamA = teamHtml(m.team_a);
+      const teamB = teamHtml(m.team_b);
       const result = m._won ? '<span class="result-w">W</span>' : m._lost ? '<span class="result-l">L</span>' : '<span class="result-d">—</span>';
       const score = (m.score_a != null && m.score_b != null) ? `${m.score_a}–${m.score_b}` : '?–?';
       const dur   = m._duration > 0 ? fmtDuration(m._duration) : '';
@@ -1070,7 +1613,10 @@ const PlayerApp = (() => {
       const inA = (m.team_a||[]).includes(linkedId);
       const myTeam  = inA ? teamA : teamB;
       const oppTeam = inA ? teamB : teamA;
-      return `<div class="history-card ${m._won ? 'won' : m._lost ? 'lost' : ''}">
+      const day = new Date(m.ended_at || m.started_at).toDateString();
+      const dayHeader = member && day !== lastDay ? `<div class="hist-day">${esc(dateStr)}</div>` : '';
+      lastDay = day;
+      return `${dayHeader}<div class="history-card ${m._won ? 'won' : m._lost ? 'lost' : ''}">
         <div class="hist-header">
           ${result}
           <span class="hist-score">${score}</span>
@@ -1079,14 +1625,22 @@ const PlayerApp = (() => {
           ${cal ? `<span class="hist-meta">🔥${esc(cal)}</span>` : ''}
         </div>
         <div class="hist-teams">
-          <span class="hist-my-team">${esc(myTeam)}</span>
+          <span class="hist-my-team">${myTeam}</span>
           <span class="hist-vs">vs</span>
-          <span class="hist-opp-team">${esc(oppTeam)}</span>
+          <span class="hist-opp-team">${oppTeam}</span>
         </div>
       </div>`;
     }).join('');
 
-    el.innerHTML = `<div class="tab-scroll">${rows}</div>`;
+    const more = myMatches.length - shown.length;
+    const teaser = walkIn && more > 0
+      ? perksTeaser([`🕐 All ${myMatches.length} of your games, grouped by visit`, '🤝 Partner and opponent stats', '📅 Month-by-month summary'])
+      : '';
+    el.innerHTML = `<div class="tab-scroll">
+      ${member ? '<div class="member-section-label">⭐ Full history</div>' : ''}
+      ${rows}
+      ${teaser}
+    </div>`;
   }
 
   // ── Insights Tab ──────────────────────────────────────────
@@ -1125,6 +1679,68 @@ const PlayerApp = (() => {
   }
 
   // ── Profile Tab ───────────────────────────────────────────
+  /** Play preferences as the club has them (once approved and available), else as saved on the phone. */
+  function playPrefsForDisplay() {
+    if (linkedId && playerData && 'game_types' in playerData) {
+      return { gameTypes: playerData.game_types, gamePriority: playerData.game_priority, playStyle: playerData.play_style, answered: true };
+    }
+    return { gameTypes: profile.gameTypes, gamePriority: profile.gamePriority, playStyle: profile.playStyle, answered: 'gameTypes' in profile };
+  }
+
+  function memberHeroHtml() {
+    if (!linkedId) return '';
+    if (isMember()) {
+      const until = memberUntil();
+      const days = until ? PlayerStats.daysUntil(until) : null;
+      return `<div class="member-pill-lg">⭐ Member${membership?.plan ? ` · ${esc(membership.plan)}` : ''}</div>
+        ${until ? `<div class="member-until">until ${esc(fmtDay(until))}</div>` : ''}
+        ${days != null && days >= 0 && days <= 14
+          ? `<div class="member-renew">Renews soon — ${days === 0 ? 'your membership ends today' : `${days} day${days === 1 ? '' : 's'} left`}. Ask your queue master to renew.</div>`
+          : ''}`;
+    }
+    if (membershipAvailable && membership && !membership.active && membership.ends_on) {
+      return `<div class="member-until">Membership ended ${esc(fmtDay(membership.ends_on))}</div>`;
+    }
+    return '';
+  }
+
+  function exclusionsSectionHtml() {
+    if (!linkedId || !exclusionsAvailable) return '';
+    const activeIds = new Set(myExclusions);
+    const rows = exclusionRows.map(r => {
+      const p = allPlayers.find(x => x.id === r.excluded_player_id);
+      const status = EXCLUSION_STATUS[r.status] || EXCLUSION_STATUS.pending;
+      return `<div class="exclusion-row">
+        <div class="exclusion-main">
+          <div><strong>${esc(p?.name || 'A player')}</strong> <span class="exclusion-level">${esc(EXCLUSION_REASONS[r.reason] || '')}</span></div>
+          ${r.note ? `<div class="exclusion-note">“${esc(r.note)}”</div>` : ''}
+          <div class="exclusion-status status-${esc(r.status || 'pending')}">${esc(status)}</div>
+        </div>
+        <button class="btn-exclusion-remove" title="Withdraw this request" onclick="PlayerApp.removeExclusion('${uid(r.excluded_player_id)}')">✕</button>
+      </div>`;
+    }).join('');
+    const choices = allPlayers
+      .filter(p => p.id !== linkedId && !activeIds.has(p.id))
+      .sort((a, b) => String(a.name).localeCompare(String(b.name)));
+    return `<div class="section-block">
+      <h4>🚫 Prefer not to be matched with</h4>
+      <p class="profile-note">Ask your queue master not to put you in a game with someone. ${esc(EXCLUSION_DISCLAIMER)}</p>
+      ${rows || '<div class="empty-note">No requests.</div>'}
+      <div class="exclusion-form">
+        <select id="excl-player-select" class="excl-select" aria-label="Player">
+          <option value="">— Select player —</option>
+          ${choices.map(p => `<option value="${esc(p.id)}">${esc(p.name)}</option>`).join('')}
+        </select>
+        <select id="excl-reason-select" class="excl-select" aria-label="Reason">
+          <option value="">— Reason —</option>
+          ${Object.entries(EXCLUSION_REASONS).map(([k, v]) => `<option value="${k}">${esc(v)}</option>`).join('')}
+        </select>
+        <textarea id="excl-note" class="excl-note" maxlength="200" rows="2" placeholder="Anything the queue master should know? (optional, only they see it)"></textarea>
+        <button class="btn-excl-add" onclick="PlayerApp.addExclusion()">Send request</button>
+      </div>
+    </div>`;
+  }
+
   function renderProfileTab() {
     const el = document.getElementById('tab-profile');
     if (!el || currentTab !== 'profile') return;
@@ -1135,23 +1751,36 @@ const PlayerApp = (() => {
     const weightNote = profile.weightKg
       ? `${profile.weightKg} kg`
       : 'Not entered (using average estimate for calories)';
+    const level = p?.skill_level || profile.skillLevel;
+    const levelNote = linkedId
+      ? 'Set by your queue master'
+      : `${LEVEL_SOURCE_LABEL[profile.levelSource] || 'You chose it'} — your queue master confirms it`;
+    const prefs = playPrefsForDisplay();
+    const types = PlayerCloud.gameTypesForCloud(prefs.gameTypes);
+    const gamesLabel = types ? GAME_TYPE_LABEL[types[0]] : prefs.answered ? 'Both — all-rounder' : 'Not answered';
 
     el.innerHTML = `
       <div class="tab-scroll">
         <div class="profile-hero">
           <div class="profile-avatar">${esc(profile.displayName.charAt(0).toUpperCase())}</div>
           <div class="profile-name">${esc(profile.displayName)}</div>
-          <div class="profile-level-badge level-badge-lg">${esc(p?.skill_level || profile.skillLevel)}</div>
+          <div class="profile-level-badge level-badge-lg">${esc(level)}</div>
+          ${memberHeroHtml()}
           ${linkedId ? '<div class="linked-badge">✅ Account linked</div>' : '<div class="linked-badge unlinked">⏳ Pending approval</div>'}
         </div>
+
+        ${buildOfferCard()}
 
         <div class="section-block">
           <h4>My Details</h4>
           <div class="profile-row"><span>Name</span><span>${esc(profile.displayName)}</span></div>
           <div class="profile-row"><span>Contact</span><span>${esc(profile.contact || '—')}</span></div>
           <div class="profile-row"><span>Doubles side</span><span>${esc(PLAYS_AS_LABEL[profile.playsAs] || 'Not answered')}</span></div>
+          <div class="profile-row"><span>Games</span><span>${esc(gamesLabel)}</span></div>
+          ${!types && prefs.answered ? `<div class="profile-row"><span>Top priority</span><span>${esc(GAME_TYPE_LABEL[prefs.gamePriority] || 'No preference')}</span></div>` : ''}
+          <div class="profile-row"><span>Kind of game</span><span>${esc(PLAY_STYLE_LABEL[prefs.playStyle] || 'Either')}</span></div>
           <div class="profile-row"><span>Weight</span><span>${esc(weightNote)}</span></div>
-          <div class="profile-row"><span>Level</span><span>${esc(p?.skill_level || profile.skillLevel)}</span></div>
+          <div class="profile-row"><span>Level</span><span class="profile-level-cell">${esc(Levels.describe(level))}<small>${esc(levelNote)}</small></span></div>
           <div class="profile-row"><span>ELO Rating</span><span>${p?.rating || '—'}</span></div>
           <div class="profile-row"><span>Device ID</span><span class="device-id">${deviceId.substring(0,8)}…</span></div>
         </div>
@@ -1173,48 +1802,61 @@ const PlayerApp = (() => {
           <button class="btn-outline-sm danger" onclick="PlayerApp.resetProfile()">🗑 Reset App</button>
         </div>
 
-        <div class="section-block">
-          <h4>🚫 Prefer Not to Play With</h4>
-          <p class="profile-note">Players you add here will be excluded from set requests. The system will flag any QM-assigned match involving them.</p>
-          ${myExclusions.length === 0
-            ? '<div class="empty-note">No exclusions set.</div>'
-            : myExclusions.map(eid => {
-                const p = allPlayers.find(x => x.id === eid);
-                return `<div class="exclusion-row">
-                  <span>${esc(p?.name || eid)}</span>
-                  <span class="exclusion-level">${esc(p?.skill_level || '')}</span>
-                  <button class="btn-exclusion-remove" onclick="PlayerApp.removeExclusion('${uid(eid)}')">✕</button>
-                </div>`;
-              }).join('')}
-          <div class="exclusion-add-row">
-            <select id="excl-player-select" class="excl-select">
-              <option value="">— Select player —</option>
-              ${allPlayers
-                .filter(p => p.id !== linkedId && !myExclusions.includes(p.id))
-                .map(p => `<option value="${esc(p.id)}">${esc(p.name)} (${esc(p.skill_level)})</option>`)
-                .join('')}
-            </select>
-            <button class="btn-excl-add" onclick="PlayerApp.addExclusion()">+ Add</button>
-          </div>
-        </div>
+        ${exclusionsSectionHtml()}
       </div>`;
   }
 
+  /** Server messages from request_exclusion are written for players (10-request limit etc.). */
+  function exclusionErrorMessage(error) {
+    if (['22023', '42501', 'P0001'].includes(error?.code) && error.message) return error.message;
+    if (error?.code === '23514') return 'Please pick a reason and keep the note under 200 characters.';
+    if (error?.code === '23503') return 'That player is no longer on the club list.';
+    return 'Something went wrong. Check your connection and try again.';
+  }
+
+  async function refreshExclusions() {
+    setExclusions(await PlayerCloud.getExclusions(deviceId));
+  }
+
   async function addExclusion() {
-    const sel = document.getElementById('excl-player-select');
-    const excludedId = sel?.value;
+    if (!linkedId) return;
+    const excludedId = document.getElementById('excl-player-select')?.value;
+    const reason = document.getElementById('excl-reason-select')?.value;
+    const note = (document.getElementById('excl-note')?.value || '').trim().slice(0, 200);
     if (!excludedId) return toast('Select a player first');
-    const { error } = await PlayerCloud.addExclusion(linkedId, excludedId);
-    if (error && error.code !== '23505') { toast('Failed: ' + error.message); return; }
-    myExclusions.push(excludedId);
-    toast('Player added to exclusion list.');
+    if (!EXCLUSION_REASONS[reason]) return toast('Pick a reason');
+    const name = allPlayers.find(p => p.id === excludedId)?.name || 'this player';
+    if (!(await Dialog.confirm({
+      title: `Ask not to be matched with ${name}?`,
+      message: EXCLUSION_DISCLAIMER,
+      details: [`Reason: ${EXCLUSION_REASONS[reason]}`],
+      confirmText: 'Send request',
+    }))) return;
+    const { error } = await PlayerCloud.requestExclusion(deviceId, excludedId, reason, note);
+    if (error) {
+      Dialog.alert({ title: "Couldn't send your request", message: exclusionErrorMessage(error) });
+      return;
+    }
+    await refreshExclusions();
+    toast('Sent to your queue master.');
     renderProfileTab();
   }
 
   async function removeExclusion(excludedId) {
-    await PlayerCloud.removeExclusion(linkedId, excludedId);
-    myExclusions = myExclusions.filter(id => id !== excludedId);
-    toast('Removed from exclusion list.');
+    if (!excludedId || !linkedId) return;
+    const name = allPlayers.find(p => p.id === excludedId)?.name || 'this player';
+    if (!(await Dialog.confirm({
+      title: 'Withdraw your request?',
+      message: `You may be matched with ${name} again.`,
+      confirmText: 'Withdraw',
+    }))) return;
+    const { error } = await PlayerCloud.withdrawExclusion(deviceId, excludedId);
+    if (error) {
+      Dialog.alert({ title: "Couldn't withdraw it", message: exclusionErrorMessage(error) });
+      return;
+    }
+    await refreshExclusions();
+    toast('Request withdrawn.');
     renderProfileTab();
   }
 
@@ -1226,8 +1868,13 @@ const PlayerApp = (() => {
       if (!f || !profile) return;
       document.getElementById('setup-name').value    = profile.displayName || '';
       document.getElementById('setup-contact').value = profile.contact || '';
-      document.getElementById('setup-level').value   = profile.skillLevel || 'C';
       document.getElementById('setup-plays-as').value = profile.playsAs || '';
+      const types = PlayerCloud.gameTypesForCloud(profile.gameTypes);
+      document.getElementById('setup-game-types').value = types ? types[0] : ('gameTypes' in profile ? 'both' : '');
+      document.getElementById('setup-game-priority').value = profile.gamePriority || '';
+      document.getElementById('setup-play-style').value = profile.playStyle || '';
+      syncGamePriorityRow();
+      prefillLevel();
       if (profile.weightKg) {
         document.getElementById('weight-toggle').checked = true;
         document.getElementById('weight-row').style.display = 'block';
@@ -1244,7 +1891,9 @@ const PlayerApp = (() => {
       danger: true,
     }))) return;
     for (const key of Object.keys(localStorage)) {
-      if (key.startsWith('linkedPlayerId:') || key.startsWith('bqm-currency:')) localStorage.removeItem(key);
+      if (['linkedPlayerId:', 'bqm-currency:', 'bqm-play-synced:', 'bqm-offer-dismissed:'].some(k => key.startsWith(k))) {
+        localStorage.removeItem(key);
+      }
     }
     for (const key of ['playerProfile', 'deviceId', CLUBS_KEY, CURRENT_CLUB_KEY]) localStorage.removeItem(key);
     location.reload();
@@ -1263,7 +1912,12 @@ const PlayerApp = (() => {
     const lv = document.getElementById('header-level');
     if (av) av.textContent = profile.displayName.charAt(0).toUpperCase();
     if (nm) nm.textContent = profile.displayName;
-    if (lv) lv.textContent = `Level ${profile.skillLevel}`;
+    if (lv) lv.textContent = `Level ${playerData?.skill_level || profile.skillLevel}`;
+    const mem = document.getElementById('header-member');
+    if (mem) {
+      mem.hidden = !isMember();
+      mem.textContent = isMember() ? '⭐ Member' : '';
+    }
   }
 
   return {
@@ -1275,6 +1929,7 @@ const PlayerApp = (() => {
     _setPickPlayer, _setNextStep, _setBackStep, _submitSetRequest,
     respondToInvite, cancelMyMatchRequest,
     addExclusion, removeExclusion,
+    openOffer, dismissOffer,
     editProfile, resetProfile,
   };
 })();

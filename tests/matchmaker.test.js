@@ -170,3 +170,52 @@ test('games count from the start of the open session', () => {
   nowRef.value = t0 + 12 * 3600000; // well past midnight, same session
   assert.equal(DB.gamesToday(DB.get(), a), 1);
 });
+
+// ── Play profiles, members-only sessions ──
+test('a player who only plays mixed is never put in a men\'s game', () => {
+  const { DB, Matchmaker, add } = club();
+  const mixedOnly = DB.addPlayer('MixOnly', 'C', 'M', { gameTypes: ['mixed'] }).id;
+  DB.enqueueMany([mixedOnly, add('M2', 'C', 'M'), add('M3', 'C', 'M'), add('M4', 'C', 'M'), add('M5', 'C', 'M')]);
+  const [m] = Matchmaker.findMatches();
+  assert.ok(m, 'the other four men still play');
+  assert.ok(![...m.teamA, ...m.teamB].includes(mixedOnly));
+});
+
+test('women\'s-doubles-only players play together, not in mixed', () => {
+  const { DB, Matchmaker, add } = club();
+  const ws = ['W1', 'W2', 'W3', 'W4'].map(n => DB.addPlayer(n, 'C', 'F', { gameTypes: ['same'] }).id);
+  DB.enqueueMany([add('M1', 'C', 'M'), add('M2', 'C', 'M'), ...ws]);
+  const [m] = Matchmaker.findMatches();
+  assert.equal(m.label, "Women's");
+});
+
+test('all-rounders get their top-priority game type when the queue allows', () => {
+  const { DB, Matchmaker } = club();
+  const ids = [['M1', 'M'], ['M2', 'M'], ['F1', 'F'], ['F2', 'F']]
+    .map(([n, g]) => DB.addPlayer(n, 'C', g, { gamePriority: 'mixed' }).id);
+  DB.enqueueMany(ids);
+  assert.equal(Matchmaker.findMatches()[0].label, 'Mixed');
+});
+
+test('friendly and competitive players are kept apart when possible', () => {
+  const { DB, Matchmaker } = club({ format: 'any' });
+  const f = ['F1', 'F2', 'F3', 'F4'].map(n => DB.addPlayer(n, 'C', null, { playStyle: 'friendly' }).id);
+  const c = ['C1', 'C2', 'C3', 'C4'].map(n => DB.addPlayer(n, 'C', null, { playStyle: 'competitive' }).id);
+  // interleaved in the queue
+  DB.enqueueMany([f[0], c[0], f[1], c[1], f[2], c[2], f[3], c[3]]);
+  const [m] = Matchmaker.findMatches();
+  const picked = [...m.teamA, ...m.teamB];
+  assert.ok(picked.every(id => f.includes(id)) || picked.every(id => c.includes(id)));
+});
+
+test('members-only session: walk-ins in the queue are not matched', () => {
+  const { DB, Matchmaker, add } = club({ format: 'any' });
+  const members = ['A', 'B', 'C', 'D'].map(n => add(n, 'C'));
+  const walkIn = add('Walk', 'C');
+  const today = DB.isoDate();
+  for (const id of members) DB.addMembership({ playerId: id, plan: '1 year', startsOn: today, endsOn: '2099-12-31' });
+  DB.startSession({ name: 'Members night', courtCount: 1, kind: 'members', membersOnly: true });
+  DB.enqueueMany([walkIn, ...members]);
+  const [m] = Matchmaker.findMatches();
+  assert.ok(![...m.teamA, ...m.teamB].includes(walkIn));
+});

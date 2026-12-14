@@ -645,7 +645,8 @@ const App = (() => {
 
       return `<tr>
         <td>${i + 1}</td>
-        <td><strong>${esc(p.name)}</strong></td>
+        <td><strong>${esc(p.name)}</strong>${memberStar(db, p.id)}
+          <div class="player-prefs">${esc(playProfileSummary(p))}</div></td>
         <td><button class="gender-toggle ${p.gender ? `gender-${p.gender}` : ''}" data-action="cycle-gender" data-id="${esc(p.id)}"
               title="Doubles side: ${esc(playsAsLabel(p.gender))} — click to change">${genderMark(p)}</button></td>
         <td>${p.rating}</td>
@@ -657,6 +658,7 @@ const App = (() => {
         <td>
           ${!inMatch && !inQueue ? `<button class="btn btn-xs btn-queue" data-action="enqueue" data-id="${esc(p.id)}">+ Queue</button>` : ''}
           ${inQueue ? `<button class="btn btn-xs btn-dequeue" data-action="dequeue" data-id="${esc(p.id)}">- Queue</button>` : ''}
+          <button class="btn btn-xs" data-action="edit-player" data-id="${esc(p.id)}" title="Level, play preferences, membership">✎</button>
           ${!inMatch ? `<button class="btn btn-xs btn-danger" data-action="remove-player" data-id="${esc(p.id)}">✕</button>` : ''}
         </td>
       </tr>`;
@@ -682,7 +684,7 @@ const App = (() => {
       return `
         <div class="queue-item" data-id="${esc(qEntry.id)}">
           <span class="queue-pos">${i + 1}</span>
-          <span class="queue-name">${esc(p.name)}${p.gender ? ` <span class="gender-mark gender-${p.gender}">${genderMark(p)}</span>` : ''}</span>
+          <span class="queue-name">${esc(p.name)}${memberStar(db, p.id)}${p.gender ? ` <span class="gender-mark gender-${p.gender}">${genderMark(p)}</span>` : ''}</span>
           <span class="level-badge level-${p.skillLevel.replace('+','p')}">${esc(p.skillLevel)}</span>
           <span class="queue-rating">⭐ ${p.rating}</span>
           <span class="queue-wait" title="Wait time">⏱ ${waitStr}</span>
@@ -989,6 +991,125 @@ const App = (() => {
     return g === 'M' ? "♂ men's side" : g === 'F' ? "♀ women's side" : 'any side';
   }
 
+  function memberStar(db, playerId) {
+    const m = DB.activeMembership(db, playerId);
+    return m ? ` <span class="member-star" title="Member (${esc(m.plan)}) until ${esc(m.endsOn)}">⭐</span>` : '';
+  }
+
+  const GAME_TYPE_LABEL = { mixed: 'Mixed', same: "Men's/Women's" };
+  /** "Mixed only · competitive · level from quiz" */
+  function playProfileSummary(p) {
+    const bits = [];
+    if (p.gameTypes) bits.push(`${GAME_TYPE_LABEL[p.gameTypes[0]]} only`);
+    else if (p.gamePriority) bits.push(`All-rounder, prefers ${GAME_TYPE_LABEL[p.gamePriority].toLowerCase()}`);
+    if (p.playStyle) bits.push(p.playStyle);
+    if (p.levelSource && p.levelSource !== 'qm' && p.levelSource !== 'letters') {
+      bits.push(`level ${typeof Levels !== 'undefined' ? Levels.SOURCES[p.levelSource] : p.levelSource} — check`);
+    }
+    return bits.join(' · ');
+  }
+
+  // ── Player dialog: level, play preferences, membership ──
+  let _editingPlayerId = null;
+
+  function openPlayerDialog(id) {
+    const db = DB.get();
+    const p = db.players.find(x => x.id === id);
+    if (!p) return;
+    _editingPlayerId = id;
+    document.getElementById('pd-title').textContent = p.name;
+    document.getElementById('pd-level').value = p.skillLevel;
+    document.getElementById('pd-level-note').textContent = p.levelSource && p.levelSource !== 'qm'
+      ? `The player ${typeof Levels !== 'undefined' ? Levels.SOURCES[p.levelSource] : p.levelSource}. Saving confirms the level.`
+      : '';
+    document.getElementById('pd-side').value = p.gender || '';
+    document.getElementById('pd-games').value = p.gameTypes ? p.gameTypes[0] : '';
+    document.getElementById('pd-priority').value = p.gamePriority || '';
+    document.getElementById('pd-style').value = p.playStyle || '';
+    togglePriority();
+    // Membership
+    const m = DB.activeMembership(db, id);
+    const latest = (db.memberships || []).filter(x => x.playerId === id).sort((a, b) => (a.endsOn < b.endsOn ? 1 : -1))[0];
+    document.getElementById('pd-membership').innerHTML = m
+      ? `⭐ Member — <strong>${esc(m.plan)}</strong>, ${esc(m.startsOn)} to ${esc(m.endsOn)}`
+      : latest ? `Not a member now (last: ${esc(latest.plan)}, ended ${esc(latest.endsOn)})` : 'Not a member';
+    const today = DB.isoDate();
+    const start = m && m.endsOn >= today ? nextDayISO(m.endsOn) : today;
+    document.getElementById('pd-m-start').value = start;
+    document.getElementById('pd-m-plan').value = '1 year';
+    applyMembershipPlan();
+    document.getElementById('pd-m-amount').value = '';
+    document.getElementById('pd-m-add').textContent = m ? 'Renew' : 'Add membership';
+    document.getElementById('player-dialog').classList.add('open');
+  }
+
+  function closePlayerDialog() {
+    _editingPlayerId = null;
+    document.getElementById('player-dialog').classList.remove('open');
+  }
+
+  function togglePriority() {
+    document.getElementById('pd-priority-wrap').style.display = document.getElementById('pd-games').value ? 'none' : '';
+  }
+
+  function savePlayerDialog() {
+    const db = DB.get();
+    const p = db.players.find(x => x.id === _editingPlayerId);
+    if (!p) return closePlayerDialog();
+    const level = document.getElementById('pd-level').value;
+    const games = document.getElementById('pd-games').value;
+    const changes = {
+      gender: document.getElementById('pd-side').value || null,
+      gameTypes: games ? [games] : null,
+      gamePriority: games ? null : (document.getElementById('pd-priority').value || null),
+      playStyle: document.getElementById('pd-style').value || null,
+    };
+    if (level !== p.skillLevel || (p.levelSource && p.levelSource !== 'qm')) {
+      changes.skillLevel = level;
+      changes.levelSource = 'qm';
+      // No games yet: start their rating from the confirmed level
+      if (!p.matchesPlayed && level !== p.skillLevel) changes.rating = DB.LEVEL_RATINGS[level] ?? p.rating;
+    }
+    DB.updatePlayer(p.id, changes);
+    closePlayerDialog();
+    toast(`${p.name} updated`, 'success');
+    render();
+  }
+
+  function nextDayISO(iso) {
+    const [y, m, d] = iso.split('-').map(Number);
+    return DB.isoDate(new Date(y, m - 1, d + 1).getTime());
+  }
+
+  /** 6 months / 1 year → end date (start + N months − 1 day); Custom leaves it. */
+  function applyMembershipPlan() {
+    const plan = document.getElementById('pd-m-plan').value;
+    const start = document.getElementById('pd-m-start').value;
+    const months = plan === '6 months' ? 6 : plan === '1 year' ? 12 : 0;
+    if (!months || !start) return;
+    const [y, m, d] = start.split('-').map(Number);
+    const lastOfMonth = new Date(y, m - 1 + months + 1, 0).getDate();
+    const end = d > lastOfMonth ? new Date(y, m - 1 + months, lastOfMonth) : new Date(y, m - 1 + months, d - 1);
+    document.getElementById('pd-m-end').value = DB.isoDate(end.getTime());
+  }
+
+  function addMembershipFromDialog() {
+    const id = _editingPlayerId;
+    if (!id) return;
+    const planSel = document.getElementById('pd-m-plan').value;
+    const result = DB.addMembership({
+      playerId: id,
+      plan: planSel === 'custom' ? 'Custom' : planSel,
+      startsOn: document.getElementById('pd-m-start').value,
+      endsOn: document.getElementById('pd-m-end').value,
+      amountPaid: document.getElementById('pd-m-amount').value,
+    });
+    if (!result.ok) return toast(result.reason, 'warning');
+    toast(`Membership saved for ${playerName(id, DB.get())}`, 'success');
+    openPlayerDialog(id); // refresh the dialog
+    render();
+  }
+
   /** ♂ / ♀ / – */
   function genderMark(p) {
     return p?.gender === 'M' ? '♂' : p?.gender === 'F' ? '♀' : '–';
@@ -1016,7 +1137,20 @@ const App = (() => {
     render();
   }
 
-  function enqueuePlayer(id) {
+  /** Members-only session: confirm before queueing a walk-in. */
+  async function okForSession(playerId) {
+    const db = DB.get();
+    if (!db.session?.membersOnly || DB.isMember(db, playerId)) return true;
+    return Dialog.confirm({
+      title: `${playerName(playerId, db)} isn't a member`,
+      message: `${db.session.name} is members only. Add them to the queue anyway?`,
+      note: 'Automatic matching skips non-members in a members-only session; you can still put them on a court yourself.',
+      confirmText: 'Add anyway',
+    });
+  }
+
+  async function enqueuePlayer(id) {
+    if (!(await okForSession(id))) return;
     DB.enqueue(id);
     toast('Added to queue', 'success');
     render();
@@ -1137,7 +1271,8 @@ const App = (() => {
     // Auto-assign next matches if queue has players
     setTimeout(() => {
       const freshDb = DB.get();
-      if (freshDb.queue.length >= (freshDb.settings.gameMode === 'doubles' ? 4 : 2)
+      if (freshDb.session?.autoMatch !== false
+          && freshDb.queue.length >= (freshDb.settings.gameMode === 'doubles' ? 4 : 2)
           && freshDb.courts.some(c => c.status === 'available')) {
         autoAssign();
       }
@@ -1229,12 +1364,14 @@ const App = (() => {
   // ── Join Requests ─────────────────────────────────────────
   async function refreshJoinRequests() {
     if (!Cloud.isConnected()) return;
-    const [regRequests, queueRequests, leaveRequests] = await Promise.all([
+    const [regRequests, queueRequests, leaveRequests, exclusionRows] = await Promise.all([
       Cloud.getJoinRequests('pending', 'registration'),
       Cloud.getJoinRequests('pending', 'queue_join'),
       Cloud.getJoinRequests('pending', 'queue_leave'),
+      Cloud.getExclusionRows(DB.get().players.map(p => p.id)),
     ]);
-    const totalPending = regRequests.length + queueRequests.length + leaveRequests.length;
+    const exclusionRequests = (exclusionRows || []).filter(r => r.status === 'pending');
+    const totalPending = regRequests.length + queueRequests.length + leaveRequests.length + exclusionRequests.length;
     const badge      = document.getElementById('requests-badge');
     const countBadge = document.getElementById('requests-count-badge');
     const panel      = document.getElementById('join-requests-panel');
@@ -1303,11 +1440,13 @@ const App = (() => {
           <div class="join-req-info">
             <div class="join-req-name">${esc(req.display_name)}</div>
             <div class="join-req-meta">
-              Level: <strong>${esc(req.skill_level)}</strong>
+              Level: <strong>${esc(req.skill_level)}</strong>${req.level_source && req.level_source !== 'letters'
+                ? ` <span class="req-hint">(${esc(typeof Levels !== 'undefined' ? Levels.SOURCES[req.level_source] || '' : '')} — please check)</span>` : ''}
               · Plays: <strong>${esc(playsAsLabel(DB.normalizeGender(req.plays_as || req.gender)))}</strong>
               ${req.contact ? ` · ${esc(req.contact)}` : ''}
               · ${time}
             </div>
+            ${requestPrefs(req) ? `<div class="join-req-meta">${esc(requestPrefs(req))}</div>` : ''}
           </div>
           <div class="join-req-actions">
             <select id="link-player-${esc(req.id)}" class="join-req-player-select">
@@ -1321,7 +1460,42 @@ const App = (() => {
       }).join('');
     }
 
+    // ── "Prefer not to play with" requests (private to the QMs) ──
+    if (exclusionRequests.length > 0) {
+      html += `<div class="req-section-label" style="margin-top:${html ? 14 : 0}px">🚫 Pairing requests <span class="req-hint">(only you see these; the other player is never told)</span></div>`;
+      html += exclusionRequests.map(r => {
+        const key = `${r.player_id}|${r.excluded_player_id}`;
+        return `<div class="join-request-card">
+          <div class="join-req-info">
+            <div class="join-req-name">${esc(playerName(r.player_id, db))} → prefers not to play with ${esc(playerName(r.excluded_player_id, db))}</div>
+            <div class="join-req-meta">Reason: <strong>${esc(EXCLUSION_REASON[r.reason] || 'Not given')}</strong>${r.note ? ` · “${esc(r.note)}”` : ''}</div>
+          </div>
+          <div class="join-req-actions">
+            <button class="btn btn-xs btn-success" data-action="excl-approve" data-key="${esc(key)}" title="The matchmaker will keep them apart">✓ Apply</button>
+            <button class="btn btn-xs btn-danger" data-action="excl-decline" data-key="${esc(key)}">✕ Don't apply</button>
+          </div>
+        </div>`;
+      }).join('');
+    }
+
     list.innerHTML = html || '<div class="empty-state">No pending requests.</div>';
+  }
+
+  const EXCLUSION_REASON = { level: 'Level gap', style: 'Playing style', safety: 'Safety concern', other: 'Other' };
+
+  async function decideExclusion(key, status) {
+    const [playerId, excludedId] = String(key).split('|');
+    if (!(await Cloud.decideExclusion(playerId, excludedId, status))) return;
+    toast(status === 'approved' ? 'Applied — they won\'t be matched together automatically' : 'Not applied', 'info');
+    await DB.syncFromCloud(); // refresh the matchmaker's list
+    refreshJoinRequests();
+    render();
+  }
+
+  /** "Mixed only · competitive" from a sign-up */
+  function requestPrefs(req) {
+    const types = Array.isArray(req.game_types) && req.game_types.length === 1 ? req.game_types : null;
+    return playProfileSummary({ gameTypes: types, gamePriority: types ? null : req.game_priority, playStyle: req.play_style });
   }
 
   // Requests shown in the panel, by id — buttons pass only the id, never user-entered text.
@@ -1332,6 +1506,7 @@ const App = (() => {
     const req = _joinRequests.get(String(requestId));
     if (!req?.player_id) return toast('Player not linked', 'warning');
     if (!DB.get().players.some(p => p.id === req.player_id)) return toast('Unknown player — refresh and try again', 'warning');
+    if (!(await okForSession(req.player_id))) return;
     DB.enqueue(req.player_id);
     await Cloud.approveJoinRequest(req.id, req.player_id);
     document.getElementById(`req-${requestId}`)?.remove();
@@ -1426,6 +1601,15 @@ const App = (() => {
     toast('Set request rejected.', 'info');
   }
 
+  /** Play profile from a sign-up, normalised like DB.newPlayer does. */
+  function profileFromRequest(req) {
+    const p = DB.newPlayer('x', 'C', 1200, null, {
+      gameTypes: req.game_types, gamePriority: req.game_priority,
+      playStyle: req.play_style, levelSource: req.level_source || null,
+    });
+    return { gameTypes: p.gameTypes, gamePriority: p.gamePriority, playStyle: p.playStyle, levelSource: p.levelSource };
+  }
+
   async function approveJoinRequest(requestId) {
     const req = _joinRequests.get(String(requestId));
     if (!req) return toast('Request not found — refresh and try again', 'warning');
@@ -1440,7 +1624,7 @@ const App = (() => {
     if (!playerId) {
       if (!Cloud.isConnected()) {
         // Offline: create locally only
-        playerId = DB.addPlayer(displayName, skillLevel, gender).id;
+        playerId = DB.addPlayer(displayName, skillLevel, gender, profileFromRequest(req)).id;
       } else {
         // Online: create in Supabase ONLY — real-time sync brings it to localStorage
         // Do NOT call DB.addPlayer here — that's what caused duplicates
@@ -1451,6 +1635,7 @@ const App = (() => {
           initialRating: DB.LEVEL_RATINGS[skillLevel] ?? 1200,
           skillLevel,
           gender,
+          ...profileFromRequest(req),
           matchesPlayed: 0, wins: 0, losses: 0,
           totalPointsScored: 0, totalPointsLost: 0,
           streak: 0, lastMatchAt: null,
@@ -1672,6 +1857,10 @@ const App = (() => {
     return { charged, collected };
   }
 
+  const SESSION_KIND_LABEL = {
+    open: 'Open play', members: 'Members night', tournament: 'Small tournament', clinic: 'Clinic', other: 'Other',
+  };
+
   function renderSessionBar(db) {
     const el = document.getElementById('session-bar');
     if (!el) return;
@@ -1691,9 +1880,12 @@ const App = (() => {
     el.className = 'session-bar open';
     el.innerHTML = `
       <div>
-        <div class="session-bar-title">🟢 ${esc(s.name)}</div>
+        <div class="session-bar-title">🟢 ${esc(s.name)}
+          ${s.kind && s.kind !== 'open' ? `<span class="session-tag">${esc(SESSION_KIND_LABEL[s.kind] || s.kind)}</span>` : ''}
+          ${s.membersOnly ? '<span class="session-tag member">⭐ Members only</span>' : ''}
+          ${s.autoMatch === false ? '<span class="session-tag" title="Matches are not assigned automatically after a game">Manual matching</span>' : ''}</div>
         <div class="session-bar-meta">Started ${esc(started)} · ${esc(formatDuration(Date.now() - s.startedAt))} ·
-          entrance ${esc(money(s.entranceFee))} · shuttle ${esc(money(s.shuttleCost))}/game</div>
+          entrance ${esc(money(s.entranceFee))}${s.memberEntranceFee != null ? ` (members ${esc(money(s.memberEntranceFee))})` : ''} · shuttle ${esc(money(s.shuttleCost))}/game</div>
       </div>
       <div class="session-bar-stats">
         <span>👥 <strong>${db.attendance.length}</strong> players</span>
@@ -1709,25 +1901,58 @@ const App = (() => {
     if (db.session) return toast(`${db.session.name} is already running`, 'warning');
     const active = db.schedules.filter(s => s.active);
     const today = new Date().getDay();
+    const me = typeof Cloud !== 'undefined' ? Cloud.getUser()?.id : null;
+    const sameDay = t => new Date(t).toDateString() === new Date().toDateString();
+    // Planned by the owner: today's and upcoming ones not started yet
+    const plans = (db.sessionPlans || []).filter(p => p.startsAt > Date.now() - 12 * 3600000);
+    const fmtPlan = p => new Date(p.startsAt).toLocaleString([], { weekday: 'short', month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' });
     const select = document.getElementById('ses-schedule');
-    select.innerHTML = active
-      .map(s => `<option value="${esc(s.id)}">${esc(s.name)}${s.dayOfWeek != null ? ` (${DAYS[s.dayOfWeek]})` : ''}</option>`)
-      .join('') + '<option value="">One-off session (no schedule)</option>';
-    // Today's schedule first, else the first one
+    select.innerHTML =
+      (plans.length ? `<optgroup label="Planned by the owner">${plans.map(p => `<option value="plan:${esc(p.id)}">
+        ${esc(p.title)} — ${esc(fmtPlan(p))}${p.assignedQm && p.assignedQm === me ? ' (assigned to you)' : ''}</option>`).join('')}</optgroup>` : '')
+      + `<optgroup label="Your schedules">${active
+        .map(s => `<option value="${esc(s.id)}">${esc(s.name)}${s.dayOfWeek != null ? ` (${DAYS[s.dayOfWeek]})` : ''}</option>`)
+        .join('')}<option value="">One-off session (no schedule)</option></optgroup>`;
+    // Today's plan (mine first), else today's schedule, else the first one
+    const todaysPlan = plans.find(p => sameDay(p.startsAt) && p.assignedQm === me) || plans.find(p => sameDay(p.startsAt));
     const todays = active.find(s => s.dayOfWeek === today);
-    select.value = todays?.id || active[0]?.id || '';
+    select.value = todaysPlan ? `plan:${todaysPlan.id}` : (todays?.id || active[0]?.id || '');
     applySessionSchedule();
     document.getElementById('session-dialog').classList.add('open');
   }
 
+  /** The plan or schedule picked in the Start session dialog. */
+  function pickedSessionSource(db = DB.get()) {
+    const v = document.getElementById('ses-schedule').value;
+    if (v.startsWith('plan:')) return { plan: (db.sessionPlans || []).find(p => p.id === v.slice(5)) || null };
+    return { schedule: db.schedules.find(s => s.id === v) || null };
+  }
+
   function applySessionSchedule() {
     const db = DB.get();
-    const schedule = db.schedules.find(s => s.id === document.getElementById('ses-schedule').value);
+    const { plan, schedule } = pickedSessionSource(db);
     const date = new Date().toLocaleDateString([], { weekday: 'short', month: 'short', day: 'numeric' });
-    document.getElementById('ses-name').value = `${schedule ? schedule.name : 'Open play'} — ${date}`;
-    document.getElementById('ses-courts').value = schedule?.courtCount ?? db.settings.courtCount;
-    document.getElementById('ses-entrance').value = schedule?.entranceFee ?? 0;
-    document.getElementById('ses-shuttle').value = schedule?.shuttleCost ?? db.settings.shuttleCost;
+    const src = plan || schedule;
+    document.getElementById('ses-name').value = plan ? plan.title : `${schedule ? schedule.name : 'Open play'} — ${date}`;
+    document.getElementById('ses-courts').value = src?.courtCount ?? db.settings.courtCount;
+    document.getElementById('ses-entrance').value = src?.entranceFee ?? 0;
+    document.getElementById('ses-member-entrance').value = src?.memberEntranceFee ?? '';
+    document.getElementById('ses-shuttle').value = src?.shuttleCost ?? db.settings.shuttleCost;
+    document.getElementById('ses-kind').value = plan?.kind || 'open';
+    document.getElementById('ses-members-only').checked = !!plan?.membersOnly;
+    document.getElementById('ses-auto-match').checked = plan ? plan.autoMatch !== false : true;
+    document.getElementById('ses-plan-note').textContent = plan?.notes ? `Owner's note: ${plan.notes}` : '';
+  }
+
+  /** Kind presets: members → members only; tournament / clinic → you set the games. */
+  function applySessionKind() {
+    const kind = document.getElementById('ses-kind').value;
+    if (kind === 'members') document.getElementById('ses-members-only').checked = true;
+    if (kind === 'open') {
+      document.getElementById('ses-members-only').checked = false;
+      document.getElementById('ses-auto-match').checked = true;
+    }
+    if (kind === 'tournament' || kind === 'clinic') document.getElementById('ses-auto-match').checked = false;
   }
 
   function closeSessionDialog() {
@@ -1739,13 +1964,23 @@ const App = (() => {
     const courtCount = parseInt(document.getElementById('ses-courts').value, 10);
     const entranceFee = parseFloat(document.getElementById('ses-entrance').value) || 0;
     const shuttleCost = parseFloat(document.getElementById('ses-shuttle').value) || 0;
+    const memberRaw = document.getElementById('ses-member-entrance').value;
+    const memberEntranceFee = memberRaw === '' ? null : parseFloat(memberRaw);
     if (!name) return toast('Give the session a name', 'warning');
     if (!(courtCount >= 1 && courtCount <= 20)) return toast('Courts must be between 1 and 20', 'warning');
-    if (entranceFee < 0 || shuttleCost < 0) return toast('Fees cannot be negative', 'warning');
+    if (entranceFee < 0 || shuttleCost < 0 || (memberEntranceFee != null && !(memberEntranceFee >= 0))) {
+      return toast('Fees cannot be negative', 'warning');
+    }
+    const { plan, schedule } = pickedSessionSource();
     const result = DB.startSession({
-      scheduleId: document.getElementById('ses-schedule').value || null,
-      name, courtCount, entranceFee, shuttleCost,
+      scheduleId: schedule?.id || null,
+      planId: plan?.id || null,
+      name, courtCount, entranceFee, shuttleCost, memberEntranceFee,
+      kind: document.getElementById('ses-kind').value,
+      membersOnly: document.getElementById('ses-members-only').checked,
+      autoMatch: document.getElementById('ses-auto-match').checked,
     });
+    if (result.ok && plan) DB.update(d => { d.sessionPlans = (d.sessionPlans || []).filter(p => p.id !== plan.id); });
     if (!result.ok) return toast(`Can't start: ${result.reason}`, 'warning');
     closeSessionDialog();
     toast(`${name} started`, 'success');
@@ -1800,7 +2035,7 @@ const App = (() => {
       <div class="schedule-row" style="${s.active ? '' : 'opacity:.55'}">
         <span class="schedule-row-name">${esc(s.name)}${s.active ? '' : ' (archived)'}</span>
         <span class="schedule-row-meta">${esc(scheduleWhen(s))} · ${s.courtCount} courts ·
-          entrance ${esc(money(s.entranceFee))} · shuttle ${esc(money(s.shuttleCost))}/game</span>
+          entrance ${esc(money(s.entranceFee))}${s.memberEntranceFee != null ? ` (members ${esc(money(s.memberEntranceFee))})` : ''} · shuttle ${esc(money(s.shuttleCost))}/game</span>
         <span class="flex-gap">
           ${s.active
             ? `<button class="btn btn-xs" data-action="edit-schedule" data-id="${esc(s.id)}">Edit</button>
@@ -1822,12 +2057,14 @@ const App = (() => {
     const courtCount = parseInt(document.getElementById('sch-courts').value, 10);
     const entranceFee = parseFloat(document.getElementById('sch-entrance').value) || 0;
     const shuttleCost = parseFloat(document.getElementById('sch-shuttle').value) || 0;
+    const memberRaw = document.getElementById('sch-member-entrance').value;
+    const memberEntranceFee = memberRaw === '' ? null : Math.max(0, parseFloat(memberRaw) || 0);
     if (!name) return toast('Give the schedule a name', 'warning');
     if (!(courtCount >= 1 && courtCount <= 20)) return toast('Courts must be between 1 and 20', 'warning');
     if (entranceFee < 0 || shuttleCost < 0) return toast('Fees cannot be negative', 'warning');
     const id = document.getElementById('sch-id').value || null;
     DB.saveSchedule({
-      id, name, courtCount, entranceFee, shuttleCost,
+      id, name, courtCount, entranceFee, shuttleCost, memberEntranceFee,
       dayOfWeek: day === '' ? null : parseInt(day, 10),
       startTime: document.getElementById('sch-start').value || null,
       endTime: document.getElementById('sch-end').value || null,
@@ -1847,6 +2084,7 @@ const App = (() => {
     document.getElementById('sch-end').value = s.endTime || '';
     document.getElementById('sch-courts').value = s.courtCount;
     document.getElementById('sch-entrance').value = s.entranceFee;
+    document.getElementById('sch-member-entrance').value = s.memberEntranceFee ?? '';
     document.getElementById('sch-shuttle').value = s.shuttleCost;
     document.getElementById('sch-submit').textContent = 'Save changes';
     document.getElementById('sch-cancel').style.display = '';
@@ -2123,6 +2361,9 @@ const App = (() => {
     'dequeue':          d => dequeuePlayer(d.id),
     'remove-player':    d => confirmRemovePlayer(d.id),
     'cycle-gender':     d => cycleGender(d.id),
+    'edit-player':      d => openPlayerDialog(d.id),
+    'excl-approve':     d => decideExclusion(d.key, 'approved'),
+    'excl-decline':     d => decideExclusion(d.key, 'declined'),
     'move-up':          d => moveInQueue(d.id, -1),
     'move-down':        d => moveInQueue(d.id, 1),
     'settle':           d => settlePlayer(d.id),
@@ -2278,7 +2519,8 @@ const App = (() => {
     refreshMatchRequests, approveMatchRequestSet, rejectMatchRequestSet, refreshAllRequests,
     saveSettings, previewCurrency, exportData, importData, resetData, loadDemoData,
     signIn, signUp, signOut, switchClub,
-    openSessionDialog, applySessionSchedule, closeSessionDialog, confirmStartSession, endSession,
+    closePlayerDialog, savePlayerDialog, togglePriority, applyMembershipPlan, addMembershipFromDialog,
+    openSessionDialog, applySessionSchedule, applySessionKind, closeSessionDialog, confirmStartSession, endSession,
     saveSchedule, resetScheduleForm,
     loadSessions, clearSessionFilters, closeSessionReport, exportSessionCsv,
     pushToCloud, pullFromCloud,

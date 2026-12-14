@@ -270,7 +270,7 @@ tr:hover td { background: rgba(108, 92, 231, .05); }
   letter-spacing: .3px;
 }
 input[type="text"], input[type="number"], input[type="email"], input[type="password"],
-input[type="time"], input[type="month"], select {
+input[type="time"], input[type="month"], input[type="date"], select {
   background: var(--bg);
   border: 1px solid var(--border);
   color: var(--text);
@@ -1041,3 +1041,17 @@ input[type="range"]::-webkit-slider-thumb {
   padding: 2px 8px; border-radius: 999px; background: var(--bg-card-alt); border: 1px solid var(--border);
   color: var(--text-muted);
 }
+
+/* ── Members, play profiles, session types ─────────────── */
+.member-star { font-size: .8em; margin-left: 4px; cursor: help; }
+.player-prefs { font-size: .74rem; color: var(--text-muted); margin-top: 2px; }
+.session-tag {
+  display: inline-block; font-size: .7rem; font-weight: 600; padding: 2px 8px; margin-left: 6px;
+  border-radius: 999px; background: var(--bg-card-alt); border: 1px solid var(--border); color: var(--text-muted);
+  vertical-align: middle;
+}
+.session-tag.member { color: var(--warning); border-color: rgba(253, 203, 110, .5); }
+.ses-check { display: flex; align-items: center; gap: 6px; font-size: .85rem; align-self: flex-end; padding-bottom: 8px; white-space: nowrap; }
+.ses-check input { width: auto; accent-color: var(--accent); }
+.req-hint { color: var(--text-muted); font-size: .78rem; font-weight: 400; }
+#player-dialog .dialog { max-width: 560px; }

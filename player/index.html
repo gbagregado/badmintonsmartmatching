@@ -74,22 +74,73 @@
       </div>
 
       <div class="form-group">
-        <label for="setup-level">Skill Level</label>
-        <select id="setup-level">
-          <option value="G">G — Beginner</option>
-          <option value="F">F</option>
-          <option value="F+">F+</option>
-          <option value="E">E</option>
-          <option value="E+">E+</option>
-          <option value="D">D</option>
-          <option value="D+">D+</option>
-          <option value="C" selected>C — Intermediate</option>
-          <option value="C+">C+</option>
-          <option value="B">B</option>
-          <option value="B+">B+</option>
-          <option value="A">A — Advanced</option>
-          <option value="A+">A+ — Elite</option>
+        <label for="setup-game-types">Which games do you play? (optional)</label>
+        <select id="setup-game-types">
+          <option value="">Skip this question</option>
+          <option value="mixed">Mixed doubles</option>
+          <option value="same">Men's or women's doubles</option>
+          <option value="both">Both — I'm an all-rounder</option>
         </select>
+      </div>
+
+      <div class="form-group" id="game-priority-row" hidden>
+        <label for="setup-game-priority">Top priority?</label>
+        <select id="setup-game-priority">
+          <option value="">No preference</option>
+          <option value="mixed">Mixed doubles</option>
+          <option value="same">Men's or women's doubles</option>
+        </select>
+      </div>
+
+      <div class="form-group">
+        <label for="setup-play-style">What kind of game are you looking for?</label>
+        <select id="setup-play-style">
+          <option value="">Either</option>
+          <option value="friendly">Friendly — for fun</option>
+          <option value="competitive">Competitive — I want a challenge</option>
+        </select>
+        <div class="weight-hint">
+          🤝 Helps your queue master set up games you'll enjoy. They still balance the queue, levels and numbers on the night.
+        </div>
+      </div>
+
+      <div class="form-group" id="level-group">
+        <label>Your level</label>
+        <div id="level-choose">
+          <div class="weight-hint level-hint">
+            🙂 There's no wrong answer — your queue master confirms your level after you join. Pick whichever way is easiest for you.
+          </div>
+          <div class="level-modes">
+            <button type="button" class="level-mode-btn" data-mode="letters">🔤 I know my level</button>
+            <button type="button" class="level-mode-btn" data-mode="category">🏸 Pick a category</button>
+            <button type="button" class="level-mode-btn" data-mode="quiz">🧭 Help me find my level</button>
+          </div>
+          <div class="level-panel" id="level-panel-letters" hidden>
+            <label for="setup-level">Letter level</label>
+            <select id="setup-level">
+              <option value="G">G — Beginner</option>
+              <option value="F">F</option>
+              <option value="F+">F+</option>
+              <option value="E">E</option>
+              <option value="E+">E+</option>
+              <option value="D">D</option>
+              <option value="D+">D+</option>
+              <option value="C" selected>C — Intermediate</option>
+              <option value="C+">C+</option>
+              <option value="B">B</option>
+              <option value="B+">B+</option>
+              <option value="A">A — Advanced</option>
+              <option value="A+">A+ — Elite</option>
+            </select>
+          </div>
+          <div class="level-panel" id="level-panel-category" hidden>
+            <div id="level-categories" class="level-cards"></div>
+          </div>
+          <div class="level-panel" id="level-panel-quiz" hidden>
+            <div id="level-quiz"></div>
+          </div>
+        </div>
+        <div id="level-readonly" class="level-readonly" hidden></div>
       </div>
 
       <div class="form-group">
@@ -128,6 +179,7 @@
       <div class="player-header-avatar" id="header-avatar">?</div>
       <div>
         <div class="player-header-name" id="header-name">Player</div>
+        <div class="player-header-member" id="header-member" hidden></div>
         <div class="player-header-level" id="header-level">Level —</div>
         <div class="player-header-club" id="header-club"></div>
       </div>
@@ -193,9 +245,11 @@
   <script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2/dist/umd/supabase.min.js"></script>
   <script src="/js/dialog.js"></script>
   <script src="/js/money.js"></script>
+  <script src="/js/levels.js"></script>
   <script src="/js/fairness.js"></script>
   <script src="/player/js/player-cloud.js"></script>
   <script src="/player/js/player-tips.js"></script>
+  <script src="/player/js/player-stats.js"></script>
   <script src="/player/js/player-app.js"></script>
 
   <script>

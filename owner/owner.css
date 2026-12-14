@@ -57,7 +57,54 @@ tr.owner-total td { font-weight: 700; border-top: 2px solid var(--border); }
 }
 .icon-btn:hover { color: var(--accent); border-color: var(--accent); }
 
+textarea {
+  background: var(--bg); border: 1px solid var(--border); color: var(--text);
+  padding: 10px 14px; border-radius: var(--radius); font-family: inherit; font-size: .88rem;
+  outline: none; resize: vertical; width: 100%; min-width: 0;
+}
+textarea:focus { border-color: var(--accent); }
+
+/* Tables: small second lines, tags, status badges, row buttons */
+.owner-sub { color: var(--text-muted); font-size: .78rem; margin-top: 2px; }
+.owner-tags { display: flex; flex-wrap: wrap; gap: 4px; margin-top: 4px; }
+.owner-tag {
+  display: inline-block; font-size: .7rem; font-weight: 600; padding: 1px 8px; border-radius: 999px;
+  background: var(--bg-card-alt); border: 1px solid var(--border); color: var(--text-muted);
+}
+.owner-tag-members, .owner-kind-members { color: var(--accent); border-color: rgba(108,92,231,.4); }
+.owner-kind-tournament { color: var(--warning); border-color: rgba(253,203,110,.4); }
+.owner-kind-clinic { color: var(--success); border-color: rgba(0,184,148,.4); }
+.badge.owner-st-active, .badge.owner-st-running { background: rgba(0,184,148,.15); color: var(--success); }
+.badge.owner-st-expiring, .badge.owner-st-missed { background: rgba(253,203,110,.15); color: var(--warning); }
+.badge.owner-st-expired, .badge.owner-st-cancelled { background: rgba(225,112,85,.15); color: var(--danger); }
+.badge.owner-st-upcoming, .badge.owner-st-planned { background: rgba(108,92,231,.15); color: var(--accent); }
+.badge.owner-st-done { background: rgba(138,143,168,.15); color: var(--text-muted); }
+tr.owner-muted td { opacity: .55; }
+td.owner-row-actions { white-space: nowrap; text-align: right; }
+td.owner-row-actions > * + * { margin-left: 4px; }
+
+/* Membership offer editor on a club card */
+.owner-offer { margin-top: 12px; border-top: 1px solid var(--border); padding-top: 10px; }
+.owner-offer summary { cursor: pointer; font-size: .88rem; }
+.owner-offer-summary { color: var(--text-muted); font-size: .82rem; margin-left: 6px; }
+.owner-offer-form { display: flex; flex-direction: column; gap: 10px; margin-top: 10px; max-width: 640px; }
+.owner-offer-plans { display: flex; flex-direction: column; gap: 6px; margin-bottom: 6px; }
+.owner-offer-plan { display: flex; gap: 6px; align-items: center; }
+.owner-offer-plan .op-name { flex: 2; }
+.owner-offer-plan .op-price { flex: 1; width: 110px; }
+.owner-offer-preview { margin: 0; }
+
+/* Plan dialog */
+.dialog.owner-dialog-wide { max-width: 580px; max-height: 92vh; overflow-y: auto; }
+.dialog.owner-dialog-wide .form-row { margin-bottom: 12px; }
+.dialog.owner-dialog-wide .form-group input, .dialog.owner-dialog-wide .form-group select { width: 100%; }
+.owner-grow { flex: 1; min-width: 120px; }
+.owner-checks { gap: 18px; }
+.owner-checks label { display: inline-flex; align-items: center; gap: 6px; font-size: .88rem; cursor: pointer; }
+#tab-members .schedule-form .form-group { min-width: 130px; }
+
 @media (max-width: 700px) {
   .owner-club-actions input[type="email"] { width: 100%; }
   .owner-club-actions .btn-danger { margin-left: 0; }
+  td.owner-row-actions { white-space: normal; }
 }

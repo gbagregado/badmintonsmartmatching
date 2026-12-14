@@ -16,7 +16,7 @@
   <header class="app-header">
     <div>
       <h1>🏸 Court Owner</h1>
-      <span class="subtitle">Clubs, queue masters and court rent</span>
+      <span class="subtitle">Clubs, schedule, members and court rent</span>
     </div>
     <div class="owner-header-right">
       <select id="currency-select" title="Currency shown on this page"></select>
@@ -59,6 +59,8 @@
   <div id="screen-app" style="display:none">
     <nav class="tab-nav">
       <button class="tab-btn active" data-tab="clubs">Clubs</button>
+      <button class="tab-btn" data-tab="plans">Schedule</button>
+      <button class="tab-btn" data-tab="members">Members</button>
       <button class="tab-btn" data-tab="sessions">Sessions</button>
       <button class="tab-btn" data-tab="rent">Court rent</button>
       <button class="btn btn-outline btn-sm owner-refresh" data-action="refresh" title="Reload from the cloud">↻ Refresh</button>
@@ -88,6 +90,97 @@
         <p class="owner-note owner-small">Players type the club code (or scan the QR the queue master shows) to join. It can't be changed later, so posters keep working.</p>
       </div>
       <div id="clubs-list"></div>
+    </section>
+
+    <!-- Schedule (session plans) -->
+    <section id="tab-plans" class="tab-panel">
+      <div class="flex-gap mb-16 owner-filters">
+        <select id="plan-filter-club" title="Club"></select>
+        <button class="btn btn-primary btn-sm" data-action="new-plan" style="margin-left:auto">＋ Plan a session</button>
+      </div>
+      <p class="owner-note" id="plans-msg" style="display:none"></p>
+      <h4 class="owner-h4">Upcoming</h4>
+      <div class="table-wrap mb-16"><table>
+        <thead><tr>
+          <th>When</th><th>Club</th><th>Session</th><th class="num">Courts</th><th class="num">Entrance</th>
+          <th class="num">Shuttle</th><th>Queue master</th><th>Status</th><th></th>
+        </tr></thead>
+        <tbody id="plans-upcoming-body"></tbody>
+      </table></div>
+      <h4 class="owner-h4">Past 30 days</h4>
+      <div class="table-wrap"><table>
+        <thead><tr>
+          <th>When</th><th>Club</th><th>Session</th><th class="num">Courts</th><th class="num">Entrance</th>
+          <th class="num">Shuttle</th><th>Queue master</th><th>Status</th><th></th>
+        </tr></thead>
+        <tbody id="plans-past-body"></tbody>
+      </table></div>
+      <p class="owner-note owner-small">The assigned queue master (or any queue master of the club) starts a planned session from the Queue Manager; its fees and courts come from the plan, and court rent is billed for the planned hours.</p>
+    </section>
+
+    <!-- Members -->
+    <section id="tab-members" class="tab-panel">
+      <div class="flex-gap mb-16 owner-filters">
+        <select id="mem-filter-club" title="Club"></select>
+        <select id="mem-filter-status" title="Status">
+          <option value="active">Active (and starting later)</option>
+          <option value="expiring">Expiring in 14 days</option>
+          <option value="expired">Expired</option>
+          <option value="all">All</option>
+        </select>
+      </div>
+      <div id="members-totals" class="sessions-totals mb-16"></div>
+
+      <div class="settings-section" id="membership-form-section">
+        <h4 id="mf-heading">➕ Add membership</h4>
+        <form id="membership-form" class="schedule-form">
+          <div class="form-group">
+            <label for="mf-club">Club</label>
+            <select id="mf-club" required></select>
+          </div>
+          <div class="form-group">
+            <label for="mf-player">Player</label>
+            <select id="mf-player" required></select>
+          </div>
+          <div class="form-group">
+            <label for="mf-plan">Plan</label>
+            <select id="mf-plan">
+              <option value="6 months">6 months</option>
+              <option value="1 year">1 year</option>
+              <option value="Custom">Custom</option>
+            </select>
+          </div>
+          <div class="form-group">
+            <label for="mf-start">Starts</label>
+            <input type="date" id="mf-start" required>
+          </div>
+          <div class="form-group">
+            <label for="mf-end">Ends (last day)</label>
+            <input type="date" id="mf-end" required>
+          </div>
+          <div class="form-group">
+            <label for="mf-amount">Amount paid</label>
+            <input type="number" id="mf-amount" min="0" step="0.01" placeholder="optional">
+          </div>
+          <div class="form-group">
+            <label for="mf-note">Note</label>
+            <input type="text" id="mf-note" maxlength="200" placeholder="optional">
+          </div>
+          <div class="flex-gap" style="align-self:flex-end">
+            <button type="submit" class="btn btn-success btn-sm">Add</button>
+            <button type="button" class="btn btn-outline btn-sm" data-action="reset-membership-form">Clear</button>
+          </div>
+        </form>
+        <p class="owner-note owner-small">The end date follows the plan (6 months or 1 year, ending the day before); change it if needed. Members get a badge in the apps and the member entrance price.</p>
+      </div>
+
+      <div class="table-wrap"><table>
+        <thead><tr>
+          <th>Player</th><th>Club</th><th>Plan</th><th>Starts</th><th>Ends</th><th>Status</th>
+          <th class="num">Paid</th><th>Note</th><th></th>
+        </tr></thead>
+        <tbody id="members-body"></tbody>
+      </table></div>
     </section>
 
     <!-- Sessions -->
@@ -176,6 +269,86 @@
           <button type="button" class="btn btn-danger btn-sm" data-action="delete-session" style="margin-right:auto">Delete</button>
           <button type="button" class="btn btn-outline btn-sm" data-action="close-session-edit">Cancel</button>
           <button type="submit" class="btn btn-primary btn-sm">Save</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- ═══ Plan a session ═══ -->
+  <div id="plan-dialog" class="dialog-overlay">
+    <div class="dialog owner-dialog-wide">
+      <h3 id="pd-title">Plan a session</h3>
+      <form id="plan-form">
+        <div class="form-row">
+          <div class="form-group owner-grow">
+            <label for="pd-club">Club</label>
+            <select id="pd-club" required></select>
+          </div>
+          <div class="form-group owner-grow">
+            <label for="pd-kind">Kind</label>
+            <select id="pd-kind"></select>
+          </div>
+        </div>
+        <div class="form-row">
+          <div class="form-group owner-grow">
+            <label for="pd-name">Title</label>
+            <input type="text" id="pd-name" maxlength="80" placeholder="e.g. Friday open play">
+          </div>
+        </div>
+        <div class="form-row owner-checks">
+          <label><input type="checkbox" id="pd-members-only"> Members only</label>
+          <label><input type="checkbox" id="pd-auto-match" checked> Automatic matching</label>
+        </div>
+        <div class="form-row">
+          <div class="form-group">
+            <label for="pd-date">Date</label>
+            <input type="date" id="pd-date" required>
+          </div>
+          <div class="form-group">
+            <label for="pd-start">Start</label>
+            <input type="time" id="pd-start" required>
+          </div>
+          <div class="form-group">
+            <label for="pd-end">End</label>
+            <input type="time" id="pd-end" required>
+          </div>
+          <div class="form-group">
+            <label for="pd-courts">Courts</label>
+            <input type="number" id="pd-courts" min="1" max="20" step="1" required>
+          </div>
+        </div>
+        <div class="form-row">
+          <div class="form-group owner-grow">
+            <label for="pd-fee">Entrance</label>
+            <input type="number" id="pd-fee" min="0" step="0.01" required>
+          </div>
+          <div class="form-group owner-grow">
+            <label for="pd-member-fee">Member entrance</label>
+            <input type="number" id="pd-member-fee" min="0" step="0.01" placeholder="same">
+          </div>
+          <div class="form-group owner-grow">
+            <label for="pd-shuttle">Shuttle / game</label>
+            <input type="number" id="pd-shuttle" min="0" step="0.01" required>
+          </div>
+        </div>
+        <div class="form-row">
+          <div class="form-group owner-grow">
+            <label for="pd-qm">Queue master</label>
+            <select id="pd-qm"></select>
+          </div>
+          <div class="form-group" id="pd-repeat-group">
+            <label for="pd-repeat">Repeat weekly</label>
+            <select id="pd-repeat"></select>
+          </div>
+        </div>
+        <div class="form-group">
+          <label for="pd-notes">Notes</label>
+          <textarea id="pd-notes" maxlength="500" rows="2" placeholder="optional"></textarea>
+        </div>
+        <p class="session-dialog-note" id="pd-preview"></p>
+        <div class="dialog-actions">
+          <button type="button" class="btn btn-outline btn-sm" data-action="close-plan">Cancel</button>
+          <button type="submit" class="btn btn-primary btn-sm" id="pd-save">Save</button>
         </div>
       </form>
     </div>

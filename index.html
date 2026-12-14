@@ -372,6 +372,10 @@
           <input type="number" id="sch-entrance" min="0" step="1" value="0">
         </div>
         <div class="form-group" style="max-width:130px">
+          <label for="sch-member-entrance" title="Leave blank: members pay the normal entrance">Members (<span data-currency-symbol>₱</span>)</label>
+          <input type="number" id="sch-member-entrance" min="0" step="1" placeholder="same">
+        </div>
+        <div class="form-group" style="max-width:130px">
           <label for="sch-shuttle">Shuttle/game (<span data-currency-symbol>₱</span>)</label>
           <input type="number" id="sch-shuttle" min="0" step="0.50" value="0">
         </div>
@@ -483,6 +487,20 @@
         </div>
         <div class="form-row">
           <div class="form-group">
+            <label for="ses-kind">Type</label>
+            <select id="ses-kind" onchange="App.applySessionKind()">
+              <option value="open">Open play</option>
+              <option value="members">Members night</option>
+              <option value="tournament">Small tournament</option>
+              <option value="clinic">Clinic / training</option>
+              <option value="other">Other</option>
+            </select>
+          </div>
+          <label class="ses-check"><input type="checkbox" id="ses-members-only"> Members only</label>
+          <label class="ses-check" title="Off: you set each game yourself (tournaments, clinics)"><input type="checkbox" id="ses-auto-match" checked> Automatic matching</label>
+        </div>
+        <div class="form-row">
+          <div class="form-group">
             <label for="ses-courts">Courts</label>
             <input type="number" id="ses-courts" min="1" max="20">
           </div>
@@ -491,16 +509,105 @@
             <input type="number" id="ses-entrance" min="0" step="1">
           </div>
           <div class="form-group">
+            <label for="ses-member-entrance" title="Leave blank: members pay the normal entrance">Member entrance (<span data-currency-symbol>₱</span>)</label>
+            <input type="number" id="ses-member-entrance" min="0" step="1" placeholder="same">
+          </div>
+          <div class="form-group">
             <label for="ses-shuttle">Shuttle/game (<span data-currency-symbol>₱</span>)</label>
             <input type="number" id="ses-shuttle" min="0" step="0.50">
           </div>
         </div>
+        <p class="session-dialog-note" id="ses-plan-note"></p>
         <p class="session-dialog-note">Each player is charged the entrance once, the first time they join the queue or a court this session. Unpaid amounts carry over to their next visit.</p>
         <div class="dialog-actions">
           <button type="button" class="btn btn-outline btn-sm" onclick="App.closeSessionDialog()">Cancel</button>
           <button type="submit" class="btn btn-success btn-sm">Start session</button>
         </div>
       </form>
+    </div>
+  </div>
+
+  <!-- ═══ Player Dialog (level, play preferences, membership) ═══ -->
+  <div id="player-dialog" class="dialog-overlay" onclick="event.target===this && App.closePlayerDialog()">
+    <div class="dialog">
+      <h3 id="pd-title">Player</h3>
+      <form onsubmit="event.preventDefault(); App.savePlayerDialog()">
+        <div class="form-row">
+          <div class="form-group">
+            <label for="pd-level">Level</label>
+            <select id="pd-level"><option value="A+">A+</option><option value="A">A</option><option value="B+">B+</option><option value="B">B</option><option value="C+">C+</option><option value="C">C</option><option value="D+">D+</option><option value="D">D</option><option value="E+">E+</option><option value="E">E</option><option value="F+">F+</option><option value="F">F</option><option value="G">G</option></select>
+          </div>
+          <div class="form-group">
+            <label for="pd-side">Doubles side</label>
+            <select id="pd-side">
+              <option value="">Any side</option>
+              <option value="M">♂ Men's side</option>
+              <option value="F">♀ Women's side</option>
+            </select>
+          </div>
+        </div>
+        <p class="session-dialog-note" id="pd-level-note"></p>
+        <div class="form-row">
+          <div class="form-group">
+            <label for="pd-games">Plays</label>
+            <select id="pd-games" onchange="App.togglePriority()">
+              <option value="">All-rounder (any)</option>
+              <option value="mixed">Mixed only</option>
+              <option value="same">Men's / women's doubles only</option>
+            </select>
+          </div>
+          <div class="form-group" id="pd-priority-wrap">
+            <label for="pd-priority">Top priority</label>
+            <select id="pd-priority">
+              <option value="">No preference</option>
+              <option value="mixed">Mixed</option>
+              <option value="same">Men's / women's doubles</option>
+            </select>
+          </div>
+          <div class="form-group">
+            <label for="pd-style">Game style</label>
+            <select id="pd-style">
+              <option value="">Either</option>
+              <option value="friendly">Friendly</option>
+              <option value="competitive">Competitive</option>
+            </select>
+          </div>
+        </div>
+        <div class="dialog-actions">
+          <button type="button" class="btn btn-outline btn-sm" onclick="App.closePlayerDialog()">Cancel</button>
+          <button type="submit" class="btn btn-primary btn-sm">Save</button>
+        </div>
+      </form>
+
+      <div class="report-section">
+        <h4>⭐ Membership</h4>
+        <p class="session-dialog-note" id="pd-membership"></p>
+        <div class="form-row">
+          <div class="form-group">
+            <label for="pd-m-plan">Plan</label>
+            <select id="pd-m-plan" onchange="App.applyMembershipPlan()">
+              <option value="6 months">6 months</option>
+              <option value="1 year">1 year</option>
+              <option value="custom">Custom</option>
+            </select>
+          </div>
+          <div class="form-group">
+            <label for="pd-m-start">Starts</label>
+            <input type="date" id="pd-m-start" onchange="App.applyMembershipPlan()">
+          </div>
+          <div class="form-group">
+            <label for="pd-m-end">Ends</label>
+            <input type="date" id="pd-m-end">
+          </div>
+          <div class="form-group">
+            <label for="pd-m-amount">Paid (<span data-currency-symbol>₱</span>)</label>
+            <input type="number" id="pd-m-amount" min="0" step="1" placeholder="optional">
+          </div>
+        </div>
+        <div class="dialog-actions">
+          <button type="button" class="btn btn-success btn-sm" id="pd-m-add" onclick="App.addMembershipFromDialog()">Add membership</button>
+        </div>
+      </div>
     </div>
   </div>
 
@@ -523,6 +630,7 @@
   <script src="https://cdn.jsdelivr.net/npm/qrcodejs@1.0.0/qrcode.min.js"></script>
   <script src="js/dialog.js"></script>
   <script src="js/money.js"></script>
+  <script src="js/levels.js"></script>
   <script src="js/storage.js"></script>
   <script src="js/fairness.js"></script>
   <script src="js/cloud.js"></script>

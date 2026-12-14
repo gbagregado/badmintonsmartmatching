@@ -103,8 +103,200 @@ const OwnerLib = (() => {
     return rows.map(row => row.map(cell).join(',')).join('\r\n');
   }
 
+  // ── Dates as YYYY-MM-DD strings (calendar days, no time zone) ──
+  const ISO_DATE = /^(\d{4})-(\d{2})-(\d{2})$/;
+  function parseISODate(s) {
+    const m = ISO_DATE.exec(s || '');
+    if (!m) return null;
+    const d = new Date(Date.UTC(Number(m[1]), Number(m[2]) - 1, Number(m[3])));
+    return d.getUTCMonth() === Number(m[2]) - 1 && d.getUTCDate() === Number(m[3]) ? d : null;
+  }
+  const isoOf = d => d.toISOString().slice(0, 10);
+  function addDaysISO(iso, n) {
+    const d = parseISODate(iso);
+    if (!d) return null;
+    d.setUTCDate(d.getUTCDate() + n);
+    return isoOf(d);
+  }
+
+  // ── Memberships ──
+  const MEMBERSHIP_PLANS = ['6 months', '1 year'];
+  const EXPIRING_DAYS = 14;
+
+  /** "6 months" → 6, "1 year" → 12, "Custom" → null */
+  function planMonths(plan) {
+    const s = String(plan || '').trim().toLowerCase();
+    let m = /^(\d{1,2})\s*(months?|mos?)$/.exec(s);
+    if (m) return Number(m[1]) || null;
+    m = /^(\d{1,2})\s*(years?|yrs?)$/.exec(s);
+    if (m) return Number(m[1]) * 12 || null;
+    return null;
+  }
+
+  /**
+   * Last day of a membership: start + N months − 1 day ("2026-01-01", "6 months"
+   * → "2026-06-30"). When the start day doesn't exist in the end month
+   * (Aug 31 + 6 months) it runs to that month's last day. null for Custom.
+   */
+  function planEndDate(startISO, plan) {
+    const months = planMonths(plan);
+    const d = parseISODate(startISO);
+    if (!months || !d) return null;
+    const y = d.getUTCFullYear(), mo = d.getUTCMonth() + months, day = d.getUTCDate();
+    const lastDay = new Date(Date.UTC(y, mo + 1, 0)).getUTCDate();
+    return isoOf(new Date(Date.UTC(y, mo, day > lastDay ? lastDay : day - 1)));
+  }
+
+  /** 'upcoming' | 'expired' | 'expiring' (ends within 14 days) | 'active' */
+  function membershipStatus(m, todayISO) {
+    if (m.starts_on > todayISO) return 'upcoming';
+    if (m.ends_on < todayISO) return 'expired';
+    if (m.ends_on <= addDaysISO(todayISO, EXPIRING_DAYS)) return 'expiring';
+    return 'active';
+  }
+
+  const memberKey = m => `${m.club_id}|${m.player_id}`;
+  /** club|player → latest ends_on across all their memberships */
+  function latestEnds(list) {
+    const out = new Map();
+    for (const m of list) {
+      const k = memberKey(m);
+      if (!out.has(k) || m.ends_on > out.get(k)) out.set(k, m.ends_on);
+    }
+    return out;
+  }
+
+  /** A renewal starts the day after the member's latest end, or today if that's passed. */
+  function renewalStart(list, clubId, playerId, todayISO) {
+    const latest = latestEnds(list).get(`${clubId}|${playerId}`);
+    return latest && latest >= todayISO ? addDaysISO(latest, 1) : todayISO;
+  }
+
+  /**
+   * Members (distinct club+player) active today, those whose membership ends
+   * within 14 days with no renewal after it, and income (amount_paid) of
+   * memberships created in monthISO ("2026-12") and all time.
+   */
+  function membershipTotals(list, todayISO, monthISO) {
+    const latest = latestEnds(list);
+    const active = new Set(), expiring = new Set();
+    let monthIncome = 0, allTimeIncome = 0, monthCount = 0;
+    for (const m of list) {
+      const st = membershipStatus(m, todayISO);
+      const k = memberKey(m);
+      if (st === 'active' || st === 'expiring') active.add(k);
+      if (st === 'expiring' && latest.get(k) === m.ends_on) expiring.add(k);
+      const paid = Number(m.amount_paid) || 0;
+      allTimeIncome += paid;
+      if (m.created_at) {
+        const c = new Date(m.created_at);
+        const ym = `${c.getFullYear()}-${String(c.getMonth() + 1).padStart(2, '0')}`;
+        if (ym === monthISO) { monthIncome += paid; monthCount++; }
+      }
+    }
+    return {
+      active: active.size, expiring: expiring.size, monthCount,
+      monthIncome: round2(monthIncome), allTimeIncome: round2(allTimeIncome),
+    };
+  }
+
+  // ── Membership offer (clubs.member_offer) ──
+  const OFFER_LIMITS = { headline: 80, perks: 8, perk: 100, plans: 4, planName: 40, howToJoin: 200 };
+
+  /**
+   * Form input → {"headline", "perks": [..], "plans": [{name, price}], "how_to_join"}
+   * trimmed and capped, or null when there's nothing to show. Perks may be an
+   * array or text with one perk per line; a plan needs a name.
+   */
+  function normalizeOffer(input) {
+    const o = input || {};
+    const text = (v, max) => String(v ?? '').replace(/\s+/g, ' ').trim().slice(0, max).trim();
+    const perkList = Array.isArray(o.perks) ? o.perks : String(o.perks ?? '').split(/\r?\n/);
+    const perks = perkList.map(p => text(p, OFFER_LIMITS.perk)).filter(Boolean).slice(0, OFFER_LIMITS.perks);
+    const plans = (Array.isArray(o.plans) ? o.plans : [])
+      .map(p => {
+        const price = Number(p?.price);
+        return { name: text(p?.name, OFFER_LIMITS.planName), price: Number.isFinite(price) && price > 0 ? round2(price) : 0 };
+      })
+      .filter(p => p.name)
+      .slice(0, OFFER_LIMITS.plans);
+    const offer = {
+      headline: text(o.headline, OFFER_LIMITS.headline),
+      perks,
+      plans,
+      how_to_join: String(o.how_to_join ?? '').trim().slice(0, OFFER_LIMITS.howToJoin).trim(),
+    };
+    return offer.headline || perks.length || plans.length || offer.how_to_join ? offer : null;
+  }
+
+  // ── Session plans ──
+  const PLAN_KINDS = [
+    { value: 'open', label: 'Open play' },
+    { value: 'members', label: 'Members only' },
+    { value: 'tournament', label: 'Small tournament' },
+    { value: 'clinic', label: 'Clinic' },
+    { value: 'other', label: 'Other' },
+  ];
+  const kindLabel = k => PLAN_KINDS.find(x => x.value === k)?.label || 'Other';
+
+  /** Checkbox presets when the kind changes (keys left out stay as they are). */
+  function kindPresets(kind) {
+    if (kind === 'open') return { membersOnly: false, autoMatch: true };
+    if (kind === 'members') return { membersOnly: true };
+    if (kind === 'tournament' || kind === 'clinic') return { autoMatch: false };
+    return {};
+  }
+
+  const MISSED_AFTER_MS = 12 * 3600 * 1000;
+  /**
+   * 'running' | 'done' | 'cancelled' | 'missed' (started >12h ago in theory,
+   * never in practice) | 'planned'. sessionsForPlan: sessions rows with plan_id = plan.id.
+   */
+  function planStatus(plan, sessionsForPlan, nowMs) {
+    const ses = sessionsForPlan || [];
+    if (ses.some(s => !s.ended_at)) return 'running';
+    if (ses.length) return 'done';
+    if (plan.cancelled) return 'cancelled';
+    if (new Date(plan.starts_at).getTime() + MISSED_AFTER_MS < nowMs) return 'missed';
+    return 'planned';
+  }
+
+  /**
+   * Local date + "HH:MM" times → ISO timestamps. An end at or before the
+   * start is taken as after midnight (next day). End may be blank (null).
+   * Returns null when the date or start is invalid or end equals start.
+   */
+  function buildPlanTimes(dateISO, startHHMM, endHHMM) {
+    const d = parseISODate(dateISO);
+    const hm = s => {
+      const m = /^(\d{1,2}):(\d{2})/.exec(s || '');
+      return m && Number(m[1]) < 24 && Number(m[2]) < 60 ? [Number(m[1]), Number(m[2])] : null;
+    };
+    const st = hm(startHHMM);
+    if (!d || !st) return null;
+    const y = d.getUTCFullYear(), mo = d.getUTCMonth(), day = d.getUTCDate();
+    const start = new Date(y, mo, day, st[0], st[1]);
+    if (!endHHMM) return { startsAt: start.toISOString(), endsAt: null };
+    const en = hm(endHHMM);
+    if (!en || (en[0] === st[0] && en[1] === st[1])) return null;
+    const overnight = en[0] * 60 + en[1] < st[0] * 60 + st[1];
+    const end = new Date(y, mo, day + (overnight ? 1 : 0), en[0], en[1]);
+    return { startsAt: start.toISOString(), endsAt: end.toISOString() };
+  }
+
+  /** "2026-12-20", 3 → ["2026-12-20", "2026-12-27", "2027-01-03"] (1–12 weeks). */
+  function weeklyDates(dateISO, weeks) {
+    if (!parseISODate(dateISO)) return [];
+    const n = Math.min(12, Math.max(1, Math.floor(Number(weeks)) || 1));
+    return Array.from({ length: n }, (_, i) => addDaysISO(dateISO, i * 7));
+  }
+
   return {
     normalizeCode, isValidCode, suggestCode, rent, monthRange, formatHours,
     mapSessionRow, mapClubRow, sessionTotals, toCsv, round2,
+    parseISODate, addDaysISO, MEMBERSHIP_PLANS, EXPIRING_DAYS, planMonths, planEndDate,
+    membershipStatus, latestEnds, renewalStart, membershipTotals,
+    OFFER_LIMITS, normalizeOffer,
+    PLAN_KINDS, kindLabel, kindPresets, planStatus, buildPlanTimes, weeklyDates,
   };
 })();

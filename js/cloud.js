@@ -28,6 +28,7 @@ const Cloud = (() => {
   let _onErrorCallback = null;
   let _onAuthCallback = null;
   let _channel = null;
+  let _channel2 = null;
 
   async function init() {
     try {
@@ -205,6 +206,10 @@ const Cloud = (() => {
     if ('rating' in changes) row.rating = changes.rating;
     if ('skillLevel' in changes) row.skill_level = changes.skillLevel;
     if ('gender' in changes) row.gender = changes.gender || null;
+    if ('gameTypes' in changes) row.game_types = changes.gameTypes || null;
+    if ('gamePriority' in changes) row.game_priority = changes.gamePriority || null;
+    if ('playStyle' in changes) row.play_style = changes.playStyle || null;
+    if ('levelSource' in changes) row.level_source = changes.levelSource || null;
     if ('matchesPlayed' in changes) row.matches_played = changes.matchesPlayed;
     if ('wins' in changes) row.wins = changes.wins;
     if ('losses' in changes) row.losses = changes.losses;
@@ -496,7 +501,11 @@ const Cloud = (() => {
     ]);
     // Any failed read → don't overwrite local data with a partial snapshot
     if (!players || !courts || !queue || !activeMatches || !matchHistory) return null;
-    const exclusions = await getExclusionsMap(players.map(p => p.id));
+    const [exclusions, memberships, sessionPlans] = await Promise.all([
+      getExclusionsMap(players.map(p => p.id)),
+      getMemberships(),
+      getSessionPlans(),
+    ]);
     return {
       settings: settings || {},
       players,
@@ -510,6 +519,8 @@ const Cloud = (() => {
       session: sessionState ? sessionState.session : undefined,
       attendance: sessionState?.attendance,
       exclusions, // null = couldn't read them → keep local
+      memberships,  // undefined = table missing (006 not run) → keep local
+      sessionPlans,
     };
   }
 
@@ -556,15 +567,7 @@ const Cloud = (() => {
       if (!(await saveSchedule(s))) return false;
     }
     if (db.session) {
-      const { error } = await upsertRows('sessions', [withClub({
-        id: db.session.id,
-        schedule_id: db.session.scheduleId,
-        name: db.session.name,
-        court_count: db.session.courtCount,
-        entrance_fee: db.session.entranceFee,
-        shuttle_cost: db.session.shuttleCost,
-        started_at: new Date(db.session.startedAt).toISOString(),
-      })], 'id');
+      const { error } = await upsertRows('sessions', [sessionToDB(db.session)], 'id');
       if (isMissingTable(error)) return missingTable('sessions', error);
       if (error) return fail('push session', error);
       if (!(await addAttendance(db.session.id, db.attendance || []))) return false;
@@ -616,11 +619,24 @@ const Cloud = (() => {
       .subscribe((status) => {
         console.log('[Cloud] Realtime:', status);
       });
+    // Separate channel: these tables come with 006_members_and_play_profiles.sql,
+    // and a channel naming a missing table would stop the main one.
+    _channel2 = supabase.channel(`badminton-extra-${club.id}`)
+      .on('postgres_changes', { event: '*', schema: 'public', table: 'memberships', filter }, data('memberships'))
+      .on('postgres_changes', { event: '*', schema: 'public', table: 'session_plans', filter }, data('session_plans'))
+      // No club column; row-level security only delivers this club's rows to its QMs
+      .on('postgres_changes', { event: '*', schema: 'public', table: 'player_exclusions' }, () => {
+        notify('player_exclusions');
+        requests();
+      })
+      .subscribe((status) => console.log('[Cloud] Realtime (extra):', status));
   }
 
   function unsubscribe() {
     if (_channel && supabase) supabase.removeChannel(_channel);
+    if (_channel2 && supabase) supabase.removeChannel(_channel2);
     _channel = null;
+    _channel2 = null;
   }
 
   function notify(table) {
@@ -633,6 +649,10 @@ const Cloud = (() => {
       id: row.id,
       name: row.name,
       gender: row.gender === 'M' || row.gender === 'F' ? row.gender : null,
+      gameTypes: Array.isArray(row.game_types) && row.game_types.length === 1 ? row.game_types : null,
+      gamePriority: row.game_priority || null,
+      playStyle: row.play_style || null,
+      levelSource: row.level_source || null,
       rating: row.rating,
       initialRating: row.initial_rating,
       skillLevel: row.skill_level,
@@ -665,6 +685,11 @@ const Cloud = (() => {
       created_at: new Date(p.createdAt || Date.now()).toISOString(),
       // Only sent once set, so clubs that haven't run 005_matching.sql keep syncing
       ...(p.gender ? { gender: p.gender } : {}),
+      // 006 columns, also only once set
+      ...(p.gameTypes ? { game_types: p.gameTypes } : {}),
+      ...(p.gamePriority ? { game_priority: p.gamePriority } : {}),
+      ...(p.playStyle ? { play_style: p.playStyle } : {}),
+      ...(p.levelSource ? { level_source: p.levelSource } : {}),
     };
   }
 
@@ -710,6 +735,7 @@ const Cloud = (() => {
       endTime: r.end_time ? r.end_time.slice(0, 5) : null,
       courtCount: r.court_count,
       entranceFee: Number(r.entrance_fee),
+      memberEntranceFee: r.member_entrance_fee == null ? null : Number(r.member_entrance_fee),
       shuttleCost: Number(r.shuttle_cost),
       active: r.active,
     };
@@ -723,6 +749,11 @@ const Cloud = (() => {
       courtCount: r.court_count,
       entranceFee: Number(r.entrance_fee),
       shuttleCost: Number(r.shuttle_cost),
+      memberEntranceFee: r.member_entrance_fee == null ? null : Number(r.member_entrance_fee),
+      planId: r.plan_id || null,
+      kind: r.kind || 'open',
+      membersOnly: !!r.members_only,
+      autoMatch: r.auto_match !== false,
       startedAt: new Date(r.started_at).getTime(),
       endedAt: r.ended_at ? new Date(r.ended_at).getTime() : null,
       // session_summaries columns (reports)
@@ -772,15 +803,16 @@ const Cloud = (() => {
       entrance_fee: s.entranceFee,
       shuttle_cost: s.shuttleCost,
       active: s.active,
+      ...(s.memberEntranceFee != null ? { member_entrance_fee: s.memberEntranceFee } : {}),
     })], 'id');
     if (isMissingTable(error)) return missingTable('schedules', error);
     if (error) return fail('saveSchedule', error);
     return true;
   }
 
-  async function startSession(s) {
-    if (!isConnected()) return false;
-    const { error } = await supabase.from('sessions').insert(withClub({
+  /** Session row; the 006 columns only when they differ from the defaults (older databases). */
+  function sessionToDB(s) {
+    return withClub({
       id: s.id,
       schedule_id: s.scheduleId,
       name: s.name,
@@ -788,7 +820,17 @@ const Cloud = (() => {
       entrance_fee: s.entranceFee,
       shuttle_cost: s.shuttleCost,
       started_at: new Date(s.startedAt).toISOString(),
-    }));
+      ...(s.planId ? { plan_id: s.planId } : {}),
+      ...(s.kind && s.kind !== 'open' ? { kind: s.kind } : {}),
+      ...(s.membersOnly ? { members_only: true } : {}),
+      ...(s.autoMatch === false ? { auto_match: false } : {}),
+      ...(s.memberEntranceFee != null ? { member_entrance_fee: s.memberEntranceFee } : {}),
+    });
+  }
+
+  async function startSession(s) {
+    if (!isConnected()) return false;
+    const { error } = await supabase.from('sessions').insert(sessionToDB(s));
     if (error) {
       if (error.code === '23505') return fail('startSession — another session is already open (another QM device?)', error);
       return fail('startSession', error);
@@ -946,25 +988,112 @@ const Cloud = (() => {
   }
 
   /** Exclusion lists of the given players (player ids are unique to one club). */
-  /** "Prefer not to play with" lists of these players: { playerId: [excludedId] }, or null on error. */
-  async function getExclusionsMap(playerIds) {
-    if (!isConnected() || !playerIds?.length) return {};
-    const map = {};
+  /**
+   * Exclusion requests of these players (QM only; 006_members_and_play_profiles.sql),
+   * or null on error. Before 006 there is no status column: everything counts as approved.
+   */
+  async function getExclusionRows(playerIds) {
+    if (!isConnected() || !playerIds?.length) return [];
+    const rows = [];
     // Chunked: the ids go in the URL
     for (let i = 0; i < playerIds.length; i += 100) {
-      const { data, error } = await supabase.from('player_exclusions')
-        .select('player_id, excluded_player_id')
-        .in('player_id', playerIds.slice(i, i + 100));
+      const chunk = playerIds.slice(i, i + 100);
+      let { data, error } = await supabase.from('player_exclusions')
+        .select('player_id, excluded_player_id, reason, note, status, created_at')
+        .in('player_id', chunk);
+      if (error && /column/i.test(error.message || '')) {
+        ({ data, error } = await supabase.from('player_exclusions')
+          .select('player_id, excluded_player_id, created_at').in('player_id', chunk));
+      }
       if (error) {
         if (!isMissingTable(error)) console.error('[Cloud] exclusions:', error);
         return null;
       }
-      for (const row of data) {
-        if (!map[row.player_id]) map[row.player_id] = [];
-        map[row.player_id].push(row.excluded_player_id);
-      }
+      rows.push(...data.map(r => ({ status: 'approved', reason: null, note: null, ...r })));
+    }
+    return rows;
+  }
+
+  /** Approved "prefer not to play with" lists: { playerId: [excludedId] }, or null on error. */
+  async function getExclusionsMap(playerIds) {
+    const rows = await getExclusionRows(playerIds);
+    if (!rows) return null;
+    const map = {};
+    for (const row of rows) {
+      if (row.status !== 'approved') continue;
+      (map[row.player_id] ||= []).push(row.excluded_player_id);
     }
     return map;
+  }
+
+  /** QM decision on an exclusion request: 'approved' | 'declined'. */
+  async function decideExclusion(playerId, excludedId, status) {
+    if (!isConnected()) return false;
+    const { error } = await supabase.from('player_exclusions')
+      .update({ status, decided_at: new Date().toISOString(), decided_by: currentUser?.id || null })
+      .eq('player_id', playerId).eq('excluded_player_id', excludedId);
+    if (error) return fail('decideExclusion', error);
+    return true;
+  }
+
+  // ── Memberships & session plans (006) ─────────────────────
+  function mapMembershipFromDB(r) {
+    return {
+      id: r.id, playerId: r.player_id, plan: r.plan, startsOn: r.starts_on, endsOn: r.ends_on,
+      amountPaid: r.amount_paid == null ? null : Number(r.amount_paid), note: r.note || null,
+    };
+  }
+
+  /** This club's memberships, or undefined if the table doesn't exist yet. */
+  async function getMemberships() {
+    if (!isConnected()) return undefined;
+    const { data, error } = await scoped(supabase.from('memberships').select('*')).order('ends_on', { ascending: false });
+    if (error) {
+      if (!isMissingTable(error)) console.error('[Cloud] memberships:', error);
+      return undefined;
+    }
+    return data.map(mapMembershipFromDB);
+  }
+
+  async function addMembership(m) {
+    if (!isConnected()) return false;
+    const { error } = await supabase.from('memberships').insert(withClub({
+      id: m.id, player_id: m.playerId, plan: m.plan, starts_on: m.startsOn, ends_on: m.endsOn,
+      amount_paid: m.amountPaid, note: m.note,
+    }));
+    if (isMissingTable(error)) return missingTable('memberships', error);
+    if (error) return fail('addMembership', error);
+    return true;
+  }
+
+  function mapPlanFromDB(r) {
+    return {
+      id: r.id, title: r.title, kind: r.kind, membersOnly: !!r.members_only, autoMatch: r.auto_match !== false,
+      startsAt: new Date(r.starts_at).getTime(), endsAt: r.ends_at ? new Date(r.ends_at).getTime() : null,
+      courtCount: r.court_count, entranceFee: Number(r.entrance_fee),
+      memberEntranceFee: r.member_entrance_fee == null ? null : Number(r.member_entrance_fee),
+      shuttleCost: Number(r.shuttle_cost), assignedQm: r.assigned_qm || null, notes: r.notes || null,
+    };
+  }
+
+  /** The owner's planned sessions for this club from yesterday on (not cancelled), or undefined. */
+  async function getSessionPlans() {
+    if (!isConnected()) return undefined;
+    const since = new Date(Date.now() - 24 * 3600000).toISOString();
+    const { data, error } = await scoped(supabase.from('session_plans').select('*'))
+      .eq('cancelled', false).gte('starts_at', since).order('starts_at').limit(50);
+    if (error) {
+      if (!isMissingTable(error)) console.error('[Cloud] session_plans:', error);
+      return undefined;
+    }
+    // Leave out plans that already have a session
+    const ids = data.map(r => r.id);
+    let started = new Set();
+    if (ids.length) {
+      const { data: used } = await supabase.from('sessions').select('plan_id').in('plan_id', ids);
+      started = new Set((used || []).map(r => r.plan_id));
+    }
+    return data.filter(r => !started.has(r.id)).map(mapPlanFromDB);
   }
 
   return {
@@ -972,6 +1101,7 @@ const Cloud = (() => {
     getClub, setClub, getMyClubs,
     onChange, onRequestsChange, onError, onAuthChange, subscribe, unsubscribe,
     getUser, signIn, signUp, signOut,
+    getExclusionRows, decideExclusion, addMembership,
     getPlayers, addPlayer, updatePlayer, removePlayer, upsertPlayerBatch,
     getCourts, setCourts, updateCourt,
     getQueue, setQueue, enqueue, dequeue, clearQueue,

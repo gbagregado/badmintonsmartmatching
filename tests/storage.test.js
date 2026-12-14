@@ -211,3 +211,29 @@ test('doubles side: only M / F are kept, everything else fits any slot', () => {
   assert.equal(DB.addPlayer('Kim', 'C', 'F').gender, 'F');
   assert.equal(DB.addPlayer('Sam', 'C').gender, null);
 });
+
+test('members pay the member entrance price; walk-ins the normal one', () => {
+  const DB = load(['js/storage.js'])('DB');
+  const member = DB.addPlayer('Mem', 'C').id;
+  const walkIn = DB.addPlayer('Walk', 'C').id;
+  const today = DB.isoDate();
+  assert.equal(DB.addMembership({ playerId: member, plan: '6 months', startsOn: today, endsOn: today }).ok, true);
+  assert.equal(DB.addMembership({ playerId: member, plan: 'x', startsOn: today, endsOn: '2000-01-01' }).ok, false);
+  assert.ok(DB.isMember(DB.get(), member));
+  assert.ok(!DB.isMember(DB.get(), walkIn));
+  DB.startSession({ name: 'Night', courtCount: 2, entranceFee: 150, memberEntranceFee: 50 });
+  DB.enqueueMany([member, walkIn]);
+  const entrance = id => DB.get().payments.find(p => p.playerId === id && p.category === 'entrance').amount;
+  assert.equal(entrance(member), 50);
+  assert.equal(entrance(walkIn), 150);
+});
+
+test('play profile is normalised', () => {
+  const DB = load(['js/storage.js'])('DB');
+  assert.equal(DB.normalizeGameTypes(['mixed', 'same']), null);
+  assert.deepEqual([...DB.normalizeGameTypes(['same'])], ['same']);
+  const p = DB.addPlayer('A', 'C', 'F', { gameTypes: ['mixed'], gamePriority: 'same', playStyle: 'competitive', levelSource: 'quiz' });
+  assert.deepEqual([...p.gameTypes], ['mixed']);
+  assert.equal(p.gamePriority, null, 'priority only for all-rounders');
+  assert.equal(p.playStyle, 'competitive');
+});

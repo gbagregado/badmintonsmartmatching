@@ -109,8 +109,7 @@ DECLARE t TEXT;
 BEGIN
   FOREACH t IN ARRAY ARRAY['players','courts','queue','matches','badminton_settings',
                            'badminton_payments','player_devices','player_rating_history',
-                           'join_requests','match_requests','match_request_invites',
-                           'player_exclusions'] LOOP
+                           'join_requests','match_requests','match_request_invites'] LOOP
     IF t <> 'badminton_payments' THEN  -- payments: QMs only (players see players.balance)
       EXECUTE format('CREATE POLICY "read %1$s" ON public.%1$I FOR SELECT TO anon, authenticated USING (true)', t);
     END IF;
@@ -171,13 +170,10 @@ CREATE POLICY "club qm manages invites" ON match_request_invites FOR ALL TO auth
   USING (public.is_club_qm(public.match_request_club(request_id)))
   WITH CHECK (public.is_club_qm(public.match_request_club(request_id)));
 
--- ═══ player_exclusions (player preference list, within one club) ═══
-CREATE POLICY "add exclusions" ON player_exclusions FOR INSERT TO anon, authenticated
-  WITH CHECK (
-    player_id <> excluded_player_id
-    AND public.player_club(player_id) = public.player_club(excluded_player_id)
-  );
-CREATE POLICY "remove exclusions" ON player_exclusions FOR DELETE TO anon, authenticated USING (true);
+-- ═══ player_exclusions ═══
+-- Private: no policies here (nothing readable or writable with the public key).
+-- 006_members_and_play_profiles.sql gives the club's QMs access and the
+-- player app its request / withdraw functions.
 
 -- ═══ Player actions that change status go through functions ═══
 -- They check that the caller's device belongs to the player involved, and

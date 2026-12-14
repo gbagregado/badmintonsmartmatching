@@ -43,7 +43,9 @@ const DB = (() => {
                      //   category: 'shuttle'|'entrance'|'payment'|'other', createdAt, note }
     matchAnalyses: [], // local-only log of match analyses
     schedules: [],   // { id, name, dayOfWeek, startTime, endTime, courtCount, entranceFee, shuttleCost, active }
-    exclusions: {},  // { playerId: [playerId, ...] } "prefer not to play with" (read from the cloud)
+    exclusions: {},  // { playerId: [playerId, ...] } approved "prefer not to play with" (read from the cloud)
+    memberships: [], // { id, playerId, plan, startsOn, endsOn, amountPaid, note } (YYYY-MM-DD dates)
+    sessionPlans: [], // sessions the owner planned for this club (read from the cloud)
     session: null,   // the open session: { id, scheduleId, name, courtCount, entranceFee, shuttleCost, startedAt }
     attendance: [],  // player ids who joined the open session (entrance charged once each)
   };
@@ -122,6 +124,9 @@ const DB = (() => {
       session: remote.session !== undefined ? remote.session : local.session,
       attendance: remote.attendance ?? local.attendance,
       exclusions: remote.exclusions ?? local.exclusions ?? {},
+      // undefined = no such table yet (006 not run) → keep local
+      memberships: remote.memberships ?? local.memberships ?? [],
+      sessionPlans: remote.sessionPlans ?? local.sessionPlans ?? [],
     };
     save(merged);
     return true;
@@ -156,12 +161,29 @@ const DB = (() => {
     return null;
   }
 
-  function newPlayer(name, skillLevel, defaultRating = 1200, gender = null) {
+  const GAME_TYPES = ['mixed', 'same'];
+  /** ['mixed'] / ['same'] → as is; both, empty or invalid → null (all-rounder). */
+  function normalizeGameTypes(v) {
+    const list = [...new Set((Array.isArray(v) ? v : []).filter(t => GAME_TYPES.includes(t)))];
+    return list.length === 1 ? list : null;
+  }
+  const normalizePriority = v => (GAME_TYPES.includes(v) ? v : null);
+  const normalizeStyle = v => (v === 'friendly' || v === 'competitive' ? v : null);
+
+  /**
+   * @param {object} [extra] play profile: { gameTypes, gamePriority, playStyle, levelSource }
+   */
+  function newPlayer(name, skillLevel, defaultRating = 1200, gender = null, extra = {}) {
     const rating = LEVEL_RATINGS[skillLevel] ?? defaultRating;
+    const gameTypes = normalizeGameTypes(extra.gameTypes);
     return {
       id: crypto.randomUUID(),
       name: name.trim(),
       gender: normalizeGender(gender),
+      gameTypes,
+      gamePriority: gameTypes ? null : normalizePriority(extra.gamePriority),
+      playStyle: normalizeStyle(extra.playStyle),
+      levelSource: extra.levelSource || null,
       rating,
       initialRating: rating,
       skillLevel,
@@ -177,10 +199,10 @@ const DB = (() => {
   }
 
   /** @returns the new player object */
-  function addPlayer(name, skillLevel, gender = null) {
+  function addPlayer(name, skillLevel, gender = null, extra = {}) {
     let player;
     update(db => {
-      player = newPlayer(name, skillLevel, db.settings.defaultRating, gender);
+      player = newPlayer(name, skillLevel, db.settings.defaultRating, gender, extra);
       db.players.push(player);
     });
     cloud(() => Cloud.addPlayer(player));
@@ -534,6 +556,7 @@ const DB = (() => {
       endTime: input.endTime || null,
       courtCount: input.courtCount,
       entranceFee: input.entranceFee,
+      memberEntranceFee: input.memberEntranceFee ?? null, // null = members pay the normal entrance
       shuttleCost: input.shuttleCost,
       active: input.active !== false,
     };
@@ -557,7 +580,12 @@ const DB = (() => {
    * values given), so editing the schedule later never changes this session.
    * @returns {{ok: boolean, reason?: string, session?: object}}
    */
-  function startSession({ scheduleId = null, name, courtCount, entranceFee = 0, shuttleCost = 0 }) {
+  const SESSION_KINDS = ['open', 'members', 'tournament', 'clinic', 'other'];
+
+  function startSession({
+    scheduleId = null, planId = null, name, courtCount, entranceFee = 0, shuttleCost = 0,
+    memberEntranceFee = null, kind = 'open', membersOnly = false, autoMatch = true,
+  }) {
     const db = load();
     if (db.session) return { ok: false, reason: `${db.session.name} is still running — end it first` };
     const courts = initCourts(courtCount);
@@ -568,7 +596,12 @@ const DB = (() => {
       name: String(name).trim(),
       courtCount,
       entranceFee: Number(entranceFee) || 0,
+      memberEntranceFee: memberEntranceFee == null || memberEntranceFee === '' ? null : Math.max(0, Number(memberEntranceFee) || 0),
       shuttleCost: Number(shuttleCost) || 0,
+      planId,
+      kind: SESSION_KINDS.includes(kind) ? kind : 'open',
+      membersOnly: !!membersOnly,
+      autoMatch: autoMatch !== false,
       startedAt: Date.now(),
     };
     update(d => { d.session = session; d.attendance = []; });
@@ -607,9 +640,12 @@ const DB = (() => {
     const session = db.session;
     update(d => { d.attendance.push(...fresh); });
     cloud(() => Cloud.addAttendance(session.id, fresh));
-    const fee = Number(session.entranceFee) || 0;
-    if (fee > 0) {
-      addPaymentEntries(fresh.map(pid => ({
+    const charges = fresh.map(pid => {
+      const member = isMember(db, pid);
+      const fee = member && session.memberEntranceFee != null
+        ? Number(session.memberEntranceFee) || 0
+        : Number(session.entranceFee) || 0;
+      return fee > 0 ? {
         id: crypto.randomUUID(),
         playerId: pid,
         matchId: null,
@@ -618,9 +654,43 @@ const DB = (() => {
         type: 'charge',
         category: 'entrance',
         createdAt: Date.now(),
-        note: `Entrance — ${session.name}`,
-      })));
+        note: `Entrance${member && session.memberEntranceFee != null ? ' (member)' : ''} — ${session.name}`,
+      } : null;
+    }).filter(Boolean);
+    if (charges.length) addPaymentEntries(charges);
+  }
+
+  // ── Memberships ──────────────────────────────────────
+  /** Local YYYY-MM-DD */
+  function isoDate(t = Date.now()) {
+    const d = new Date(t);
+    return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+  }
+
+  /** The player's membership that covers `onDate` (YYYY-MM-DD, default today), or null. */
+  function activeMembership(db, playerId, onDate = isoDate()) {
+    let best = null;
+    for (const m of db.memberships || []) {
+      if (m.playerId !== playerId || m.startsOn > onDate || m.endsOn < onDate) continue;
+      if (!best || m.endsOn > best.endsOn) best = m;
     }
+    return best;
+  }
+  const isMember = (db, playerId, onDate) => !!activeMembership(db, playerId, onDate);
+
+  /** Record a membership (QM at the desk; the owner does it from the Owner page). */
+  function addMembership({ playerId, plan, startsOn, endsOn, amountPaid = null, note = null }) {
+    if (!playerId || !plan || !startsOn || !endsOn || endsOn < startsOn) {
+      return { ok: false, reason: 'Enter the plan and valid start and end dates' };
+    }
+    const m = {
+      id: crypto.randomUUID(), playerId, plan: String(plan).trim().slice(0, 40), startsOn, endsOn,
+      amountPaid: amountPaid == null || amountPaid === '' ? null : Math.max(0, Number(amountPaid) || 0),
+      note: note ? String(note).trim().slice(0, 200) : null,
+    };
+    update(db => { (db.memberships ||= []).push(m); });
+    cloud(() => Cloud.addMembership(m));
+    return { ok: true, membership: m };
   }
 
   function getPlayerBalance(playerId, db) {
@@ -668,6 +738,8 @@ const DB = (() => {
     updateSettings, syncFromCloud,
     chargeMatch, recordPayment, getPlayerBalance, clearPlayerBalance,
     saveSchedule, archiveSchedule, startSession, endSession,
+    activeMembership, isMember, addMembership, isoDate,
+    normalizeGameTypes, SESSION_KINDS,
     saveMatchAnalysis,
     LEVELS, LEVEL_RATINGS, normalizeGender, newPlayer,
   };

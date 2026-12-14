@@ -14,6 +14,10 @@
  *         any           gender ignored
  *       Players with no gender set fit any slot. Singles ignores gender unless
  *       the format is 'same'.
+ *     • a player doesn't play that kind of game (their "games I play": mixed,
+ *       men's/women's doubles, or both = all-rounder; with the format 'any'
+ *       gender — and so game type — is ignored)
+ *     • in a members-only session, a player isn't a member
  *     • its rating spread is over the level limit (600 ≈ 4 levels). The limit
  *       widens the longer someone in the group has waited (+100 per 5 min past
  *       15 min), and anyone at the front who has waited 20+ min must be in the
@@ -22,7 +26,10 @@
  *  3. Score what's left (lower = better): team balance (relaxed by the
  *     challenge factor), wait time and games played this session, variety
  *     (repeat partners, repeat opponents, the same four again), win streaks,
- *     and, under prefer-mixed, a small penalty for a non-mixed game.
+ *     under prefer-mixed a small penalty for a non-mixed game, a small penalty
+ *     per all-rounder not getting their top-priority game type, and mixing
+ *     "friendly" with "competitive" players. Competitive games weigh team
+ *     balance more.
  *  If nothing in the first 12 fits, it looks further down the queue and drops
  *  the level limit, but never the format or "prefer not to play with" rules —
  *  then the court waits for the queue master.
@@ -43,6 +50,9 @@ const Matchmaker = (() => {
   const OPPONENT_REPEAT_PENALTY = 40; // per earlier game against each other
   const SAME_GROUP_PENALTY = 100;     // 3+ of these players played together recently
   const NON_MIXED_PENALTY = 40;       // prefer-mixed: an all-men / all-women game ranks lower
+  const PRIORITY_MISS_PENALTY = 12;   // per all-rounder whose top-priority game type this isn't
+  const STYLE_CLASH_PENALTY = 30;     // friendly and competitive players in one game
+  const COMPETITIVE_BALANCE = 1.5;    // team-balance weight × this when the game is competitive
 
   const FORMATS = ['prefer-mixed', 'mixed', 'same', 'any'];
 
@@ -69,23 +79,28 @@ const Matchmaker = (() => {
    * @param {object[]} teamB players
    * @returns {{ok: boolean, mixed: boolean}} mixed = it can be a mixed game
    */
+  /** A player's game types: ['mixed'] / ['same'] / null = all-rounder. */
+  const plays = (p, type) => !Array.isArray(p?.gameTypes) || p.gameTypes.length !== 1 || p.gameTypes[0] === type;
+
   function formatFit(teamA, teamB, format = 'prefer-mixed') {
     const all = [...teamA, ...teamB];
     if (teamA.length === 1) { // singles
-      return { ok: format !== 'same' || canBeSameGender(all), mixed: false };
+      return { ok: format !== 'same' || canBeSameGender(all), mixed: false, types: [] };
     }
-    const mixed = canBeMixedTeam(teamA) && canBeMixedTeam(teamB);
-    const same = canBeSameGender(all);
-    const ok = format === 'any' ? true
-      : format === 'mixed' ? mixed
-      : format === 'same' ? same
-      : mixed || same;
-    return { ok, mixed };
+    if (format === 'any') return { ok: true, mixed: canBeMixedTeam(teamA) && canBeMixedTeam(teamB), types: [] };
+    // Game types this line-up can be, allowed by the format and played by all four
+    const types = [];
+    if (format !== 'same' && canBeMixedTeam(teamA) && canBeMixedTeam(teamB) && all.every(p => plays(p, 'mixed'))) {
+      types.push('mixed');
+    }
+    if (format !== 'mixed' && canBeSameGender(all) && all.every(p => plays(p, 'same'))) types.push('same');
+    return { ok: types.length > 0, mixed: types.includes('mixed'), types };
   }
 
   /** "Mixed" / "Men's" / "Women's" for a doubles line-up, or '' if genders aren't all known. */
   function lineupLabel(teamA, teamB) {
     if (teamA.length !== 2) return '';
+    if (teamA.some(p => !p) || teamB.some(p => !p)) return '';
     const g = [...teamA, ...teamB].map(genderOf);
     if (g.some(x => !x)) return '';
     if (g.every(x => x === 'M')) return "Men's";
@@ -227,20 +242,33 @@ const Matchmaker = (() => {
     const streak = id => byId(id)?.streak || 0;
     const streakBalance = Math.abs(avg(teamA.map(streak)) - avg(teamB.map(streak))) * 10;
 
-    // 5) Prefer mixed: an all-men / all-women game when the format prefers mixed
+    // 5) Game type: prefer mixed (format), and each all-rounder's top priority
     let formatPenalty = 0;
-    if (doubles && (db.settings?.doublesFormat || 'prefer-mixed') === 'prefer-mixed') {
-      const fit = formatFit(teamA.map(byId).filter(Boolean), teamB.map(byId).filter(Boolean));
-      if (!fit.mixed) formatPenalty = NON_MIXED_PENALTY;
+    const format = db.settings?.doublesFormat || 'prefer-mixed';
+    const group = players.map(p => byId(p.id) || p);
+    if (doubles && format !== 'any') {
+      const fit = formatFit(teamA.map(byId).filter(Boolean), teamB.map(byId).filter(Boolean), format);
+      // The game will be mixed whenever it can be (a line-up that could be
+      // either is only ambiguous when genders aren't all known)
+      const type = fit.mixed ? 'mixed' : 'same';
+      if (format === 'prefer-mixed' && !fit.mixed) formatPenalty += NON_MIXED_PENALTY;
+      for (const p of group) {
+        if (p.gamePriority && !p.gameTypes && p.gamePriority !== type) formatPenalty += PRIORITY_MISS_PENALTY;
+      }
     }
+
+    // 6) Play style: keep friendly and competitive players apart
+    const styles = new Set(group.map(p => p.playStyle).filter(Boolean));
+    const stylePenalty = styles.has('friendly') && styles.has('competitive') ? STYLE_CLASH_PENALTY : 0;
+    const competitive = styles.has('competitive') && !styles.has('friendly');
 
     // Weighted total (lower = better).
     // Challenge factor (settings, 0–0.5) relaxes the team-balance weight so
     // wait time and variety win more often over perfectly even teams.
     const cf = Math.min(Math.max(Number(db.settings?.challengeFactor) || 0, 0), 1);
-    const skillWeight = 0.40 * (1 - cf);
+    const skillWeight = 0.40 * (1 - cf) * (competitive ? COMPETITIVE_BALANCE : 1);
     return (skillScore * skillWeight) + (waitScore * 0.35) + (varietyPenalty * 0.15)
-      + (streakBalance * 0.10) + formatPenalty;
+      + (streakBalance * 0.10) + formatPenalty + stylePenalty;
   }
 
   function getPlayerRating(id, db) {
@@ -276,7 +304,9 @@ const Matchmaker = (() => {
     const queuedPlayers = db.queue
       .filter(q => !usedPlayerIds.has(q.id))
       .map(q => db.players.find(p => p.id === q.id))
-      .filter(Boolean);
+      .filter(Boolean)
+      // Members-only session: walk-ins wait for the queue master
+      .filter(p => !db.session?.membersOnly || DB.isMember(db, p.id));
     if (queuedPlayers.length < needed) return [];
 
     const now = Date.now();

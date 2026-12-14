@@ -1,6 +1,7 @@
 /**
- * Court owner page: clubs, their queue masters, every club's sessions and
- * the court rent each club owes. Access is enforced by the database
+ * Court owner page: clubs, their queue masters and membership offers, the
+ * session schedule (plans the QMs start), memberships, every club's sessions
+ * and the court rent each club owes. Access is enforced by the database
  * (supabase/004_owner.sql); this page only shows what the account may do.
  */
 const Owner = (() => {
@@ -15,6 +16,18 @@ const Owner = (() => {
   let sessions = [];       // OwnerLib.mapSessionRow, for the current filters
   let rentPayments = [];
   let editingSession = null;
+  let offers = new Map();        // club id → clubs.member_offer (null = none)
+  let offersError = null;
+  const openOffers = new Set();  // club ids whose offer editor is expanded
+  let memberships = [];          // memberships rows + playerName
+  let membershipsError = null;
+  const playersByClub = new Map(); // club id → [{ id, name, club_id, skill_level }]
+  let plans = [];                // session_plans rows (last 30 days onward)
+  let plansError = null;
+  let planSessions = new Map();  // plan id → sessions rows started from it
+  let planSessionsKnown = true;
+  let planDialogOpen = false;
+  let editingPlanId = null;
   let currency = Money.normalize(localStorage.getItem(CURRENCY_KEY));
 
   const $ = id => document.getElementById(id);
@@ -28,13 +41,21 @@ const Owner = (() => {
     return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
   };
   const thisMonth = () => today().slice(0, 7);
+  const localISO = d => `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+  const localHHMM = d => `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`;
+  const fmtDay = iso => (iso ? new Date(`${iso}T00:00:00`).toLocaleDateString([], { month: 'short', day: 'numeric', year: 'numeric' }) : '—');
+  const SQL_006 = '006_members_and_play_profiles.sql';
 
   function isMissing(error) {
     return !!error && (error.code === 'PGRST205' || error.code === 'PGRST202' || error.code === '42P01'
       || error.code === '42883' || /could not find|does not exist/i.test(error.message || ''));
   }
-  function errText(error) {
-    if (isMissing(error)) return 'Owner tables not set up — run supabase/004_owner.sql';
+  function errText(error, sqlFile = '004_owner.sql') {
+    if (isMissing(error)) {
+      return sqlFile === '004_owner.sql'
+        ? 'Owner tables not set up — run supabase/004_owner.sql'
+        : `Not set up yet — run supabase/${sqlFile} in the Supabase SQL editor`;
+    }
     if (error?.code === '42501' || /row-level security|permission/i.test(error?.message || '')) return 'Not allowed for this account';
     return error?.message || 'Unknown error';
   }
@@ -45,6 +66,10 @@ const Owner = (() => {
     bindUI();
     $('ses-filter-month').value = thisMonth();
     $('rp-date').value = today();
+    $('pd-kind').innerHTML = OwnerLib.PLAN_KINDS.map(k => `<option value="${esc(k.value)}">${esc(k.label)}</option>`).join('');
+    $('pd-repeat').innerHTML = Array.from({ length: 12 }, (_, i) =>
+      `<option value="${i + 1}">${i === 0 ? 'Just once' : `${i + 1} weeks`}</option>`).join('');
+    resetMembershipForm();
     if (!window.supabase?.createClient) {
       showScreen('signin');
       $('signin-msg').textContent = 'Could not load Supabase. Check the connection and reload.';
@@ -115,24 +140,30 @@ const Owner = (() => {
     await sb.auth.signOut();
     user = null;
     clubs = []; sessions = []; rentPayments = [];
+    memberships = []; plans = []; planSessions = new Map(); offers = new Map();
+    playersByClub.clear();
     await route();
   }
 
   // ── Loading ─────────────────────────────────────────
   async function refresh() {
+    playersByClub.clear();
     await loadClubs();
-    await Promise.all([loadSessions(), loadRentPayments()]);
+    await Promise.all([loadSessions(), loadRentPayments(), loadMemberships(), loadPlans()]);
   }
 
   async function loadClubs() {
-    const [bal, qms] = await Promise.all([
+    const [bal, qms, off] = await Promise.all([
       sb.from('club_rent_balances').select('*').order('name'),
       sb.rpc('owner_club_qms'),
+      sb.from('clubs').select('id, member_offer'),
     ]);
     if (bal.error || qms.error) {
       toast(`Could not load clubs: ${errText(bal.error || qms.error)}`, 'error');
       return;
     }
+    offersError = off.error || null;
+    offers = new Map((off.data || []).map(r => [r.id, r.member_offer || null]));
     clubs = bal.data.map(r => ({
       ...OwnerLib.mapClubRow(r),
       qms: qms.data.filter(q => q.club_id === r.club_id).map(q => ({ userId: q.user_id, email: q.email })),
@@ -216,7 +247,9 @@ const Owner = (() => {
           <button type="submit" class="btn btn-primary btn-sm">Add queue master</button>
           <button type="button" class="btn btn-danger btn-sm" data-action="delete-club" data-club="${esc(c.id)}">Delete club</button>
         </form>
+        ${offerHtml(c)}
       </div>`).join('');
+    el.querySelectorAll('form[data-form="offer"]').forEach(updateOfferPreview);
   }
 
   function renderClubSelects() {
@@ -225,10 +258,19 @@ const Owner = (() => {
     const keep = filter.value;
     filter.innerHTML = `<option value="">All clubs</option>${opts}`;
     filter.value = clubs.some(c => c.id === keep) ? keep : '';
-    const rp = $('rp-club');
-    const keepRp = rp.value;
-    rp.innerHTML = opts || '<option value="">No clubs</option>';
-    if (clubs.some(c => c.id === keepRp)) rp.value = keepRp;
+    for (const id of ['mem-filter-club', 'plan-filter-club']) {
+      const sel = $(id);
+      const keepSel = sel.value;
+      sel.innerHTML = `<option value="">All clubs</option>${opts}`;
+      sel.value = clubs.some(c => c.id === keepSel) ? keepSel : '';
+    }
+    for (const id of ['rp-club', 'mf-club', 'pd-club']) {
+      const sel = $(id);
+      const keepSel = sel.value;
+      sel.innerHTML = opts || '<option value="">No clubs</option>';
+      if (clubs.some(c => c.id === keepSel)) sel.value = keepSel;
+    }
+    onMembershipClubChange();
   }
 
   async function createClub(e) {
@@ -433,6 +475,605 @@ const Owner = (() => {
     await Promise.all([loadSessions(), loadClubs()]);
   }
 
+  // ── Membership offer (Clubs tab) ────────────────────
+  function offerSummary(o) {
+    if (!o) return 'Not set — players see no membership offer';
+    const parts = [o.headline ? `“${o.headline}”` : 'Membership'];
+    for (const p of o.plans) parts.push(p.price > 0 ? `${p.name} ${money(p.price)}` : p.name);
+    if (o.perks.length) parts.push(`${o.perks.length} perk${o.perks.length === 1 ? '' : 's'}`);
+    return parts.join(' · ');
+  }
+
+  function offerPlanRowHtml(p = {}) {
+    return `<div class="owner-offer-plan">
+      <input type="text" class="op-name" maxlength="${OwnerLib.OFFER_LIMITS.planName}" placeholder="e.g. 6 months" value="${esc(p.name || '')}">
+      <input type="number" class="op-price" min="0" step="0.01" placeholder="Price" value="${p.price > 0 ? esc(p.price) : ''}">
+      <button type="button" class="icon-btn" data-action="offer-remove-plan" title="Remove this plan">×</button>
+    </div>`;
+  }
+
+  function offerHtml(c) {
+    if (offersError) {
+      return `<p class="owner-note owner-small owner-offer">Membership offer: ${esc(errText(offersError, SQL_006))}</p>`;
+    }
+    const o = offers.get(c.id) || null;
+    const L = OwnerLib.OFFER_LIMITS;
+    const planRows = o?.plans?.length ? o.plans : [{ name: '' }, { name: '' }];
+    return `
+      <details class="owner-offer" data-club="${esc(c.id)}" ${openOffers.has(c.id) ? 'open' : ''}>
+        <summary><strong>Membership offer</strong> <span class="owner-offer-summary">${esc(offerSummary(o))}</span></summary>
+        <form class="owner-offer-form" data-form="offer" data-id="${esc(c.id)}">
+          <div class="form-group">
+            <label>Headline</label>
+            <input type="text" name="headline" maxlength="${L.headline}" placeholder="e.g. Play more, pay less — become a member" value="${esc(o?.headline || '')}">
+          </div>
+          <div class="form-group">
+            <label>Perks — one per line, up to ${L.perks}</label>
+            <textarea name="perks" rows="4" placeholder="Member entrance price&#10;Priority on members-only nights">${esc((o?.perks || []).join('\n'))}</textarea>
+          </div>
+          <div class="form-group">
+            <label>Plans — up to ${L.plans}</label>
+            <div class="owner-offer-plans">${planRows.map(offerPlanRowHtml).join('')}</div>
+            <div><button type="button" class="btn btn-outline btn-xs" data-action="offer-add-plan">＋ Plan</button></div>
+          </div>
+          <div class="form-group">
+            <label>How to join</label>
+            <textarea name="how_to_join" rows="2" maxlength="${L.howToJoin}" placeholder="e.g. Pay the queue master at the desk">${esc(o?.how_to_join || '')}</textarea>
+          </div>
+          <p class="owner-note owner-small owner-offer-preview"></p>
+          <div class="flex-gap">
+            <button type="submit" class="btn btn-primary btn-sm">Save offer</button>
+            ${o ? '<button type="button" class="btn btn-outline btn-sm" data-action="offer-remove">Remove offer</button>' : ''}
+          </div>
+        </form>
+      </details>`;
+  }
+
+  function readOfferForm(form) {
+    return OwnerLib.normalizeOffer({
+      headline: form.elements.headline.value,
+      perks: form.elements.perks.value,
+      plans: [...form.querySelectorAll('.owner-offer-plan')].map(r => ({
+        name: r.querySelector('.op-name').value, price: r.querySelector('.op-price').value,
+      })),
+      how_to_join: form.elements.how_to_join.value,
+    });
+  }
+
+  function updateOfferPreview(form) {
+    const o = readOfferForm(form);
+    const perkLines = form.elements.perks.value.split(/\r?\n/).filter(l => l.trim()).length;
+    const extra = perkLines > OwnerLib.OFFER_LIMITS.perks ? ` (only the first ${OwnerLib.OFFER_LIMITS.perks} perks are kept)` : '';
+    form.querySelector('.owner-offer-preview').textContent = o
+      ? `Players will see: ${offerSummary(o)}${extra}`
+      : 'Empty — saving removes the offer from the player app.';
+  }
+
+  function addOfferPlanRow(el) {
+    const form = el.closest('form');
+    const box = form.querySelector('.owner-offer-plans');
+    if (box.children.length >= OwnerLib.OFFER_LIMITS.plans) {
+      return toast(`Up to ${OwnerLib.OFFER_LIMITS.plans} plans`, 'warning');
+    }
+    box.insertAdjacentHTML('beforeend', offerPlanRowHtml());
+    box.lastElementChild.querySelector('.op-name').focus();
+    updateOfferPreview(form);
+  }
+
+  function removeOfferPlanRow(el) {
+    const form = el.closest('form');
+    el.closest('.owner-offer-plan').remove();
+    updateOfferPreview(form);
+  }
+
+  async function writeOffer(clubId, offer) {
+    const { error } = await sb.from('clubs').update({ member_offer: offer }).eq('id', clubId);
+    if (error) { toast(`Could not save the offer: ${errText(error, SQL_006)}`, 'error'); return false; }
+    offers.set(clubId, offer);
+    return true;
+  }
+
+  async function saveOffer(form) {
+    const clubId = form.dataset.id;
+    const offer = readOfferForm(form);
+    if (!(await writeOffer(clubId, offer))) return;
+    toast(offer ? `Membership offer saved for ${clubName(clubId)}` : `Membership offer removed from ${clubName(clubId)}`, 'success');
+    renderClubs(); // shows the cleaned-up values; other cards keep their state via openOffers
+  }
+
+  async function removeOffer(el) {
+    const clubId = el.closest('form').dataset.id;
+    const ok = await Dialog.confirm({
+      title: 'Remove the membership offer?',
+      message: `Players of ${clubName(clubId)} will no longer see it in the player app.`,
+      confirmText: 'Remove', danger: true,
+    });
+    if (!ok) return;
+    if (!(await writeOffer(clubId, null))) return;
+    toast('Membership offer removed', 'info');
+    renderClubs();
+  }
+
+  // ── Members tab ─────────────────────────────────────
+  const MEMBER_STATUS_LABEL = { active: 'active', expiring: 'expiring soon', expired: 'expired', upcoming: 'starts later' };
+
+  async function loadMemberships() {
+    const { data, error } = await sb.from('memberships')
+      .select('id, club_id, player_id, plan, starts_on, ends_on, amount_paid, note, created_at, player:players(name)')
+      .order('ends_on', { ascending: false }).limit(5000);
+    membershipsError = error || null;
+    memberships = error ? [] : data.map(m => ({ ...m, playerName: m.player?.name || 'Unknown player' }));
+    renderMembers();
+    renderPlayerOptions();
+  }
+
+  function renderMembers() {
+    const body = $('members-body');
+    if (membershipsError) {
+      $('members-totals').innerHTML = '';
+      body.innerHTML = `<tr><td colspan="9">Could not load memberships: ${esc(errText(membershipsError, SQL_006))}</td></tr>`;
+      return;
+    }
+    const t = today();
+    const clubId = $('mem-filter-club').value;
+    const filter = $('mem-filter-status').value;
+    const inClub = clubId ? memberships.filter(m => m.club_id === clubId) : memberships;
+    const tot = OwnerLib.membershipTotals(inClub, t, thisMonth());
+    $('members-totals').innerHTML = [
+      [tot.active, 'Active members'],
+      [tot.expiring, `Expiring in ${OwnerLib.EXPIRING_DAYS} days`],
+      [money(tot.monthIncome), `Income this month (${tot.monthCount} new)`],
+      [money(tot.allTimeIncome), 'Income all time'],
+    ].map(([v, l]) => `<div class="stat-card"><div class="stat-value">${esc(v)}</div><div class="stat-label">${esc(l)}</div></div>`).join('');
+
+    const latest = OwnerLib.latestEnds(memberships);
+    const renewed = m => latest.get(`${m.club_id}|${m.player_id}`) > m.ends_on;
+    const keep = {
+      active: (m, st) => st !== 'expired',
+      expiring: (m, st) => st === 'expiring' && !renewed(m),
+      expired: (m, st) => st === 'expired',
+      all: () => true,
+    }[filter] || (() => true);
+    const rows = inClub
+      .map(m => ({ m, st: OwnerLib.membershipStatus(m, t) }))
+      .filter(({ m, st }) => keep(m, st));
+    if (filter === 'active' || filter === 'expiring') rows.sort((a, b) => a.m.ends_on.localeCompare(b.m.ends_on));
+
+    body.innerHTML = rows.map(({ m, st }) => `
+      <tr>
+        <td><strong>${esc(m.playerName)}</strong></td>
+        <td>${esc(clubName(m.club_id))}</td>
+        <td>${esc(m.plan)}</td>
+        <td>${esc(fmtDay(m.starts_on))}</td>
+        <td>${esc(fmtDay(m.ends_on))}</td>
+        <td><span class="badge owner-st-${esc(st)}">${esc(MEMBER_STATUS_LABEL[st])}</span>${st !== 'upcoming' && renewed(m) ? ' <span class="owner-tag">renewed</span>' : ''}</td>
+        <td class="num">${m.amount_paid == null ? '—' : esc(money(m.amount_paid))}</td>
+        <td>${esc(m.note || '')}</td>
+        <td class="owner-row-actions">
+          <button class="btn btn-outline btn-xs" data-action="renew-membership" data-id="${esc(m.id)}">Renew</button>
+          ${(st === 'active' || st === 'expiring') && m.ends_on > t
+            ? `<button class="btn btn-outline btn-xs" data-action="end-membership" data-id="${esc(m.id)}">End today</button>` : ''}
+          <button class="icon-btn" data-action="delete-membership" data-id="${esc(m.id)}" title="Delete this membership">×</button>
+        </td>
+      </tr>`).join('')
+      || `<tr><td colspan="9">${memberships.length ? 'No memberships for these filters.' : 'No memberships yet. Add the first one above.'}</td></tr>`;
+  }
+
+  async function loadPlayersFor(clubId) {
+    if (!clubId || playersByClub.has(clubId)) return;
+    const { data, error } = await sb.from('players').select('id, name, club_id, skill_level')
+      .eq('club_id', clubId).order('name');
+    if (error) { toast(`Could not load players: ${errText(error)}`, 'error'); return; }
+    playersByClub.set(clubId, data.slice().sort((a, b) => a.name.localeCompare(b.name, undefined, { sensitivity: 'base' })));
+  }
+
+  function renderPlayerOptions() {
+    const sel = $('mf-player');
+    const clubId = $('mf-club').value;
+    const list = playersByClub.get(clubId);
+    const keep = sel.value;
+    if (!clubId) { sel.innerHTML = '<option value="">Create a club first</option>'; return; }
+    if (!list) { sel.innerHTML = '<option value="">Loading…</option>'; return; }
+    if (!list.length) { sel.innerHTML = '<option value="">No players in this club yet</option>'; return; }
+    const t = today();
+    const until = new Map();
+    for (const m of memberships) {
+      if (m.club_id !== clubId) continue;
+      const st = OwnerLib.membershipStatus(m, t);
+      if ((st === 'active' || st === 'expiring') && !(until.get(m.player_id) >= m.ends_on)) until.set(m.player_id, m.ends_on);
+    }
+    sel.innerHTML = '<option value="">Choose a player…</option>' + list.map(p => `
+      <option value="${esc(p.id)}">${esc(p.name)} (${esc(p.skill_level)})${until.has(p.id) ? ` · member until ${esc(fmtDay(until.get(p.id)))}` : ''}</option>`).join('');
+    if (list.some(p => p.id === keep)) sel.value = keep;
+  }
+
+  async function onMembershipClubChange() {
+    const clubId = $('mf-club').value;
+    renderPlayerOptions();
+    if (clubId && !playersByClub.has(clubId)) {
+      await loadPlayersFor(clubId);
+      if ($('mf-club').value === clubId) renderPlayerOptions();
+    }
+  }
+
+  function updateMembershipEnd() {
+    const plan = $('mf-plan').value;
+    if (plan === 'Custom') return; // the owner sets the end date
+    $('mf-end').value = OwnerLib.planEndDate($('mf-start').value, plan) || '';
+  }
+
+  function resetMembershipForm() {
+    $('mf-heading').textContent = '➕ Add membership';
+    $('mf-player').value = '';
+    $('mf-plan').value = OwnerLib.MEMBERSHIP_PLANS[0];
+    $('mf-start').value = today();
+    updateMembershipEnd();
+    $('mf-amount').value = '';
+    $('mf-amount').placeholder = 'optional';
+    $('mf-note').value = '';
+  }
+
+  async function addMembership(e) {
+    e.preventDefault();
+    const clubId = $('mf-club').value;
+    const playerId = $('mf-player').value;
+    const plan = $('mf-plan').value;
+    const startsOn = $('mf-start').value;
+    const endsOn = $('mf-end').value;
+    const amountRaw = $('mf-amount').value;
+    const amount = amountRaw === '' ? null : Number(amountRaw);
+    const note = $('mf-note').value.trim() || null;
+    if (!clubId) return toast('Create a club first', 'warning');
+    if (!playerId) return toast('Choose a player', 'warning');
+    if (!OwnerLib.parseISODate(startsOn) || !OwnerLib.parseISODate(endsOn)) return toast('Enter the start and end dates', 'warning');
+    if (endsOn < startsOn) return toast('The end date must be on or after the start date', 'warning');
+    if (amount != null && !(amount >= 0)) return toast('Enter an amount of 0 or more, or leave it empty', 'warning');
+    const { error } = await sb.from('memberships').insert({
+      club_id: clubId, player_id: playerId, plan, starts_on: startsOn, ends_on: endsOn, amount_paid: amount, note,
+    });
+    if (error) return toast(`Could not add the membership: ${errText(error, SQL_006)}`, 'error');
+    const name = playersByClub.get(clubId)?.find(p => p.id === playerId)?.name || 'Player';
+    toast(`${name} is a member until ${fmtDay(endsOn)}`, 'success');
+    resetMembershipForm();
+    await loadMemberships();
+  }
+
+  async function renewMembership(id) {
+    const m = memberships.find(x => x.id === id);
+    if (!m) return;
+    const t = today();
+    $('mf-club').value = m.club_id;
+    await onMembershipClubChange();
+    $('mf-player').value = m.player_id;
+    if ($('mf-player').value !== m.player_id) return toast('That player is no longer in the club', 'warning');
+    const start = OwnerLib.renewalStart(memberships, m.club_id, m.player_id, t);
+    const preset = OwnerLib.MEMBERSHIP_PLANS.includes(m.plan);
+    $('mf-plan').value = preset ? m.plan : 'Custom';
+    $('mf-start').value = start;
+    if (preset) updateMembershipEnd();
+    else {
+      const days = Math.round((OwnerLib.parseISODate(m.ends_on) - OwnerLib.parseISODate(m.starts_on)) / 864e5);
+      $('mf-end').value = OwnerLib.addDaysISO(start, days) || '';
+    }
+    $('mf-amount').value = '';
+    $('mf-amount').placeholder = m.amount_paid != null ? `last time ${money(m.amount_paid)}` : 'optional';
+    $('mf-note').value = '';
+    $('mf-heading').textContent = `🔁 Renew ${m.playerName}`;
+    $('membership-form-section').scrollIntoView({ behavior: 'smooth', block: 'start' });
+    $('mf-amount').focus({ preventScroll: true });
+    toast('Check the dates, enter the amount paid, then Add', 'info');
+  }
+
+  async function endMembershipToday(id) {
+    const m = memberships.find(x => x.id === id);
+    if (!m) return;
+    const t = today();
+    if (m.starts_on > t) return toast('This membership hasn\'t started — delete it instead', 'warning');
+    const ok = await Dialog.confirm({
+      title: `End ${m.playerName}'s membership today?`,
+      message: `${m.plan} at ${clubName(m.club_id)}, ${fmtDay(m.starts_on)} – ${fmtDay(m.ends_on)}. Today becomes its last day.`,
+      confirmText: 'End today', danger: true,
+    });
+    if (!ok) return;
+    const { error } = await sb.from('memberships').update({ ends_on: t }).eq('id', id);
+    if (error) return toast(`Could not update: ${errText(error, SQL_006)}`, 'error');
+    toast('Membership ends today', 'info');
+    await loadMemberships();
+  }
+
+  async function deleteMembership(id) {
+    const m = memberships.find(x => x.id === id);
+    if (!m) return;
+    const ok = await Dialog.confirm({
+      title: 'Delete this membership?',
+      message: `${m.playerName} — ${m.plan} at ${clubName(m.club_id)}, ${fmtDay(m.starts_on)} – ${fmtDay(m.ends_on)}${m.amount_paid != null ? `, paid ${money(m.amount_paid)}` : ''}.`,
+      note: 'Use this for a membership recorded by mistake. To stop a real one early, use End today.',
+      confirmText: 'Delete', danger: true,
+    });
+    if (!ok) return;
+    const { error } = await sb.from('memberships').delete().eq('id', id);
+    if (error) return toast(`Could not delete: ${errText(error, SQL_006)}`, 'error');
+    toast('Membership deleted', 'info');
+    await loadMemberships();
+  }
+
+  // ── Schedule tab (session plans) ────────────────────
+  const PLAN_STATUS_LABEL = { planned: 'planned', running: 'running', done: 'done', cancelled: 'cancelled', missed: 'missed' };
+
+  async function loadPlans() {
+    const clubId = $('plan-filter-club').value;
+    const since = new Date(Date.now() - 30 * 864e5).toISOString();
+    let q = sb.from('session_plans').select('*').gte('starts_at', since).order('starts_at').limit(1000);
+    if (clubId) q = q.eq('club_id', clubId);
+    const { data, error } = await q;
+    plansError = error || null;
+    plans = error ? [] : data;
+    planSessions = new Map();
+    planSessionsKnown = true;
+    const ids = plans.map(p => p.id);
+    for (let i = 0; i < ids.length; i += 100) {
+      const res = await sb.from('sessions').select('id, plan_id, started_at, ended_at').in('plan_id', ids.slice(i, i + 100));
+      if (res.error) {
+        planSessionsKnown = false;
+        toast(`Could not check which plans have started: ${errText(res.error, SQL_006)}`, 'error');
+        break;
+      }
+      for (const s of res.data) {
+        if (!planSessions.has(s.plan_id)) planSessions.set(s.plan_id, []);
+        planSessions.get(s.plan_id).push(s);
+      }
+    }
+    renderPlans();
+  }
+
+  const planStatusOf = p => OwnerLib.planStatus(p, planSessions.get(p.id), Date.now());
+
+  function qmEmail(clubId, userId) {
+    const own = clubs.find(c => c.id === clubId)?.qms.find(q => q.userId === userId);
+    return own ? own.email : 'A former queue master';
+  }
+
+  function planRowHtml(p) {
+    const st = planStatusOf(p);
+    const s = new Date(p.starts_at);
+    const e = p.ends_at ? new Date(p.ends_at) : null;
+    const nextDay = e && localISO(e) !== localISO(s) ? ' (+1 day)' : '';
+    const started = st === 'running' || st === 'done';
+    const actions = [];
+    actions.push(`<button class="icon-btn" data-action="edit-plan" data-id="${esc(p.id)}" title="Edit">✎</button>`);
+    actions.push(`<button class="icon-btn" data-action="copy-plan" data-id="${esc(p.id)}" title="Plan the same session a week later">⧉</button>`);
+    if (st === 'planned' || st === 'missed') actions.push(`<button class="btn btn-outline btn-xs" data-action="cancel-plan" data-id="${esc(p.id)}">Cancel</button>`);
+    if (st === 'cancelled') actions.push(`<button class="btn btn-outline btn-xs" data-action="restore-plan" data-id="${esc(p.id)}">Restore</button>`);
+    if (!started) actions.push(`<button class="icon-btn" data-action="delete-plan" data-id="${esc(p.id)}" title="Delete this plan">×</button>`);
+    return `
+      <tr class="${st === 'cancelled' ? 'owner-muted' : ''}">
+        <td>${esc(fmtDate(s))}<div class="owner-sub">${esc(fmtTime(s))}${e ? `–${esc(fmtTime(e))}${esc(nextDay)}` : ''}</div></td>
+        <td>${esc(clubName(p.club_id))}</td>
+        <td><strong>${esc(p.title)}</strong>
+          <div class="owner-tags">
+            <span class="owner-tag owner-kind-${esc(p.kind)}">${esc(OwnerLib.kindLabel(p.kind))}</span>
+            ${p.members_only ? '<span class="owner-tag owner-tag-members">members only</span>' : ''}
+            ${p.auto_match === false ? '<span class="owner-tag">auto-match off</span>' : ''}
+          </div>
+          ${p.notes ? `<div class="owner-sub">${esc(p.notes)}</div>` : ''}</td>
+        <td class="num">${esc(Number(p.court_count) || 0)}</td>
+        <td class="num">${esc(money(p.entrance_fee))}${p.member_entrance_fee != null ? `<div class="owner-sub">members ${esc(money(p.member_entrance_fee))}</div>` : ''}</td>
+        <td class="num">${esc(money(p.shuttle_cost))}</td>
+        <td>${p.assigned_qm ? esc(qmEmail(p.club_id, p.assigned_qm)) : '<span class="owner-sub">Any QM of the club</span>'}</td>
+        <td><span class="badge owner-st-${esc(st)}">${esc(PLAN_STATUS_LABEL[st])}</span></td>
+        <td class="owner-row-actions">${actions.join('')}</td>
+      </tr>`;
+  }
+
+  function renderPlans() {
+    const msg = $('plans-msg');
+    if (plansError) {
+      msg.style.display = '';
+      msg.textContent = `Could not load the schedule: ${errText(plansError, SQL_006)}`;
+      $('plans-upcoming-body').innerHTML = '<tr><td colspan="9">—</td></tr>';
+      $('plans-past-body').innerHTML = '<tr><td colspan="9">—</td></tr>';
+      return;
+    }
+    msg.style.display = 'none';
+    const midnight = new Date();
+    midnight.setHours(0, 0, 0, 0);
+    const upcoming = [], past = [];
+    for (const p of plans) {
+      if (new Date(p.starts_at) >= midnight || planStatusOf(p) === 'running') upcoming.push(p);
+      else past.push(p);
+    }
+    past.reverse();
+    $('plans-upcoming-body').innerHTML = upcoming.map(planRowHtml).join('')
+      || '<tr><td colspan="9">Nothing planned. Use “Plan a session” to schedule one.</td></tr>';
+    $('plans-past-body').innerHTML = past.map(planRowHtml).join('')
+      || '<tr><td colspan="9">No planned sessions in the past 30 days.</td></tr>';
+  }
+
+  function renderQmOptions(clubId, selected) {
+    const qms = clubs.find(c => c.id === clubId)?.qms || [];
+    const sel = $('pd-qm');
+    sel.innerHTML = '<option value="">Any QM of the club</option>'
+      + qms.map(q => `<option value="${esc(q.userId)}">${esc(q.email)}</option>`).join('');
+    sel.value = qms.some(q => q.userId === selected) ? selected : '';
+  }
+
+  /** Opens the plan dialog: new (plan = null), edit, or copy (same session a week later). */
+  function openPlanDialog(plan, { copy = false } = {}) {
+    if (!clubs.length) return toast('Create a club first', 'warning');
+    editingPlanId = plan && !copy ? plan.id : null;
+    const filterClub = $('plan-filter-club').value;
+    const clubId = plan?.club_id || filterClub || clubs[0].id;
+    $('pd-title').textContent = editingPlanId ? 'Edit planned session' : copy ? 'Plan it again' : 'Plan a session';
+    $('pd-save').textContent = editingPlanId ? 'Save' : 'Create';
+    $('pd-club').value = clubId;
+    $('pd-kind').value = plan?.kind || 'open';
+    $('pd-name').value = plan?.title || '';
+    $('pd-members-only').checked = plan ? !!plan.members_only : false;
+    $('pd-auto-match').checked = plan ? plan.auto_match !== false : true;
+    let start = plan ? new Date(plan.starts_at) : null;
+    let end = plan?.ends_at ? new Date(plan.ends_at) : null;
+    if (copy) {
+      do {
+        start = new Date(start.getFullYear(), start.getMonth(), start.getDate() + 7, start.getHours(), start.getMinutes());
+        if (end) end = new Date(end.getFullYear(), end.getMonth(), end.getDate() + 7, end.getHours(), end.getMinutes());
+      } while (start < Date.now());
+    }
+    $('pd-date').value = start ? localISO(start) : today();
+    $('pd-start').value = start ? localHHMM(start) : '18:00';
+    $('pd-end').value = end ? localHHMM(end) : (plan ? '' : '21:00');
+    $('pd-courts').value = plan?.court_count ?? 4;
+    $('pd-fee').value = plan ? Number(plan.entrance_fee) || 0 : 0;
+    $('pd-member-fee').value = plan?.member_entrance_fee ?? '';
+    $('pd-shuttle').value = plan ? Number(plan.shuttle_cost) || 0 : 0;
+    renderQmOptions(clubId, plan?.assigned_qm || '');
+    $('pd-notes').value = plan?.notes || '';
+    $('pd-repeat').value = '1';
+    $('pd-repeat-group').style.display = editingPlanId ? 'none' : '';
+    updatePlanPreview();
+    planDialogOpen = true;
+    $('plan-dialog').classList.add('open');
+    $('pd-name').focus();
+  }
+
+  function closePlanDialog() {
+    planDialogOpen = false;
+    editingPlanId = null;
+    $('plan-dialog').classList.remove('open');
+  }
+
+  function updatePlanPreview() {
+    const times = OwnerLib.buildPlanTimes($('pd-date').value, $('pd-start').value, $('pd-end').value);
+    if (!times || !times.endsAt) {
+      $('pd-preview').textContent = 'Pick a date, a start and an end time (an end before the start means after midnight).';
+      return;
+    }
+    const s = new Date(times.startsAt), e = new Date(times.endsAt);
+    const hours = OwnerLib.round2((e - s) / 3600e3);
+    const courts = Number($('pd-courts').value) || 0;
+    const rate = clubs.find(c => c.id === $('pd-club').value)?.courtRate || 0;
+    const weeks = editingPlanId ? 1 : Number($('pd-repeat').value) || 1;
+    const dates = OwnerLib.weeklyDates($('pd-date').value, weeks);
+    $('pd-preview').textContent = `${fmtDate(s)}, ${fmtTime(s)}–${fmtTime(e)}${localISO(e) !== localISO(s) ? ' (next day)' : ''}`
+      + ` · ${hours} h · court rent ${money(OwnerLib.rent(courts, hours, rate))}`
+      + (dates.length > 1 ? ` · ${dates.length} weekly sessions, the last on ${fmtDay(dates[dates.length - 1])}` : '');
+  }
+
+  function applyKindPresets() {
+    const p = OwnerLib.kindPresets($('pd-kind').value);
+    if ('membersOnly' in p) $('pd-members-only').checked = p.membersOnly;
+    if ('autoMatch' in p) $('pd-auto-match').checked = p.autoMatch;
+  }
+
+  async function savePlan(e) {
+    e.preventDefault();
+    const clubId = $('pd-club').value;
+    const kind = $('pd-kind').value;
+    const title = $('pd-name').value.trim().slice(0, 80) || OwnerLib.kindLabel(kind);
+    const date = $('pd-date').value;
+    const startT = $('pd-start').value;
+    const endT = $('pd-end').value;
+    const courts = Number($('pd-courts').value);
+    const fee = Number($('pd-fee').value);
+    const memberFeeRaw = $('pd-member-fee').value;
+    const memberFee = memberFeeRaw === '' ? null : Number(memberFeeRaw);
+    const shuttle = Number($('pd-shuttle').value);
+    const notes = $('pd-notes').value.trim().slice(0, 500) || null;
+    if (!clubId) return toast('Choose a club', 'warning');
+    const times = OwnerLib.buildPlanTimes(date, startT, endT);
+    if (!times || !times.endsAt) return toast('Enter a date, a start and an end time (the end can\'t equal the start)', 'warning');
+    if (!(Number.isInteger(courts) && courts >= 1 && courts <= 20)) return toast('Courts must be 1–20', 'warning');
+    if (!(fee >= 0) || !(shuttle >= 0) || (memberFee != null && !(memberFee >= 0))) return toast('Fees must be 0 or more', 'warning');
+
+    const base = {
+      club_id: clubId, title, kind,
+      members_only: $('pd-members-only').checked,
+      auto_match: $('pd-auto-match').checked,
+      court_count: courts, entrance_fee: fee, member_entrance_fee: memberFee, shuttle_cost: shuttle,
+      assigned_qm: $('pd-qm').value || null,
+      notes,
+    };
+
+    if (new Date(times.startsAt).getTime() < Date.now() - 3600e3) {
+      const ok = await Dialog.confirm({
+        title: 'This start time has passed',
+        message: `${fmtDate(times.startsAt)}, ${fmtTime(times.startsAt)} is in the past. Save it anyway?`,
+        confirmText: 'Save anyway',
+      });
+      if (!ok) return;
+    }
+
+    let error;
+    if (editingPlanId) {
+      const plan = plans.find(p => p.id === editingPlanId);
+      const st = plan ? planStatusOf(plan) : 'planned';
+      if (st === 'running' || st === 'done') return toast('This session has already started — it can no longer be edited', 'warning');
+      ({ error } = await sb.from('session_plans')
+        .update({ ...base, starts_at: times.startsAt, ends_at: times.endsAt }).eq('id', editingPlanId));
+    } else {
+      const rows = OwnerLib.weeklyDates(date, $('pd-repeat').value).map(d => {
+        const t = OwnerLib.buildPlanTimes(d, startT, endT);
+        return { ...base, starts_at: t.startsAt, ends_at: t.endsAt };
+      });
+      ({ error } = await sb.from('session_plans').insert(rows));
+      if (!error) toast(rows.length > 1 ? `${rows.length} weekly sessions planned` : `${title} planned`, 'success');
+    }
+    if (error) return toast(`Could not save the plan: ${errText(error, SQL_006)}`, 'error');
+    if (editingPlanId) toast('Plan updated', 'success');
+    closePlanDialog();
+    await loadPlans();
+  }
+
+  function editPlan(id, { copy = false } = {}) {
+    const p = plans.find(x => x.id === id);
+    if (!p) return;
+    if (!copy) {
+      if (!planSessionsKnown) return toast('Could not check whether it has started — refresh and try again', 'warning');
+      const st = planStatusOf(p);
+      if (st === 'running' || st === 'done') {
+        return toast(st === 'running' ? 'This session is running — change it from the Queue Manager' : 'This session is over — correct its hours or rate in Sessions', 'warning');
+      }
+    }
+    openPlanDialog(p, { copy });
+  }
+
+  async function setPlanCancelled(id, cancelled) {
+    const p = plans.find(x => x.id === id);
+    if (!p) return;
+    const st = planStatusOf(p);
+    if (st === 'running' || st === 'done') return toast('This session has already started', 'warning');
+    if (cancelled) {
+      const ok = await Dialog.confirm({
+        title: `Cancel "${p.title}"?`,
+        message: `${clubName(p.club_id)}, ${fmtDate(p.starts_at)} ${fmtTime(p.starts_at)}. Players see it as cancelled and it can't be started. You can restore it later.`,
+        confirmText: 'Cancel session', cancelText: 'Keep it', danger: true,
+      });
+      if (!ok) return;
+    }
+    const { error } = await sb.from('session_plans').update({ cancelled }).eq('id', id);
+    if (error) return toast(`Could not update: ${errText(error, SQL_006)}`, 'error');
+    toast(cancelled ? 'Session cancelled' : 'Session restored', 'info');
+    await loadPlans();
+  }
+
+  async function deletePlan(id) {
+    const p = plans.find(x => x.id === id);
+    if (!p) return;
+    if (!planSessionsKnown) return toast('Could not check whether it has started — refresh and try again', 'warning');
+    const st = planStatusOf(p);
+    if (st === 'running' || st === 'done') return toast('This session was started — it can\'t be deleted', 'warning');
+    const ok = await Dialog.confirm({
+      title: `Delete "${p.title}"?`,
+      message: `${clubName(p.club_id)}, ${fmtDate(p.starts_at)} ${fmtTime(p.starts_at)}.`,
+      note: 'To keep it visible as cancelled, use Cancel instead.',
+      confirmText: 'Delete', danger: true,
+    });
+    if (!ok) return;
+    const { error } = await sb.from('session_plans').delete().eq('id', id);
+    if (error) return toast(`Could not delete: ${errText(error, SQL_006)}`, 'error');
+    toast('Plan deleted', 'info');
+    await loadPlans();
+  }
+
   // ── Court rent tab ──────────────────────────────────
   function renderBalances() {
     const tot = clubs.reduce((a, c) => ({
@@ -511,7 +1152,7 @@ const Owner = (() => {
     sel.addEventListener('change', () => {
       currency = Money.normalize(sel.value);
       localStorage.setItem(CURRENCY_KEY, currency);
-      renderClubs(); renderSessions(); renderBalances(); renderRentPayments();
+      renderClubs(); renderSessions(); renderBalances(); renderRentPayments(); renderMembers(); renderPlans();
     });
   }
 
@@ -532,6 +1173,20 @@ const Owner = (() => {
     'clear-session-filters': () => { $('ses-filter-club').value = ''; $('ses-filter-month').value = ''; loadSessions(); },
     'export-sessions': () => exportSessions(),
     'delete-rent-payment': el => deleteRentPayment(el.dataset.id),
+    'offer-add-plan': el => addOfferPlanRow(el),
+    'offer-remove-plan': el => removeOfferPlanRow(el),
+    'offer-remove': el => removeOffer(el),
+    'reset-membership-form': () => resetMembershipForm(),
+    'renew-membership': el => renewMembership(el.dataset.id),
+    'end-membership': el => endMembershipToday(el.dataset.id),
+    'delete-membership': el => deleteMembership(el.dataset.id),
+    'new-plan': () => openPlanDialog(null),
+    'edit-plan': el => editPlan(el.dataset.id),
+    'copy-plan': el => editPlan(el.dataset.id, { copy: true }),
+    'close-plan': () => closePlanDialog(),
+    'cancel-plan': el => setPlanCancelled(el.dataset.id, true),
+    'restore-plan': el => setPlanCancelled(el.dataset.id, false),
+    'delete-plan': el => deletePlan(el.dataset.id),
   };
 
   function bindUI() {
@@ -545,7 +1200,22 @@ const Owner = (() => {
       const form = e.target;
       if (form.dataset.form === 'club') { e.preventDefault(); saveClub(form); }
       else if (form.dataset.form === 'add-qm') { e.preventDefault(); addQm(form); }
+      else if (form.dataset.form === 'offer') { e.preventDefault(); saveOffer(form); }
     });
+    document.addEventListener('input', e => {
+      const offerForm = e.target.closest?.('form[data-form="offer"]');
+      if (offerForm) updateOfferPreview(offerForm);
+    });
+    // Remember which offer editors are open across re-renders; fill the preview when opened
+    document.addEventListener('toggle', e => {
+      const d = e.target;
+      if (!d.matches?.('details.owner-offer')) return;
+      if (d.open) {
+        openOffers.add(d.dataset.club);
+        const form = d.querySelector('form[data-form="offer"]');
+        if (form) updateOfferPreview(form);
+      } else openOffers.delete(d.dataset.club);
+    }, true);
     $('signin-form').addEventListener('submit', signIn);
     $('new-club-form').addEventListener('submit', createClub);
     $('rent-payment-form').addEventListener('submit', recordRentPayment);
@@ -555,6 +1225,27 @@ const Owner = (() => {
     $('se-rate').addEventListener('input', updateSessionPreview);
     $('ses-filter-club').addEventListener('change', loadSessions);
     $('ses-filter-month').addEventListener('change', loadSessions);
+    // Members
+    $('mem-filter-club').addEventListener('change', () => {
+      const clubId = $('mem-filter-club').value;
+      if (clubId && $('mf-club').value !== clubId) { $('mf-club').value = clubId; onMembershipClubChange(); }
+      renderMembers();
+    });
+    $('mem-filter-status').addEventListener('change', renderMembers);
+    $('membership-form').addEventListener('submit', addMembership);
+    $('mf-club').addEventListener('change', onMembershipClubChange);
+    $('mf-plan').addEventListener('change', updateMembershipEnd);
+    $('mf-start').addEventListener('change', updateMembershipEnd);
+    // Schedule
+    $('plan-filter-club').addEventListener('change', loadPlans);
+    $('plan-form').addEventListener('submit', savePlan);
+    $('plan-dialog').addEventListener('click', e => { if (e.target.id === 'plan-dialog') closePlanDialog(); });
+    $('pd-kind').addEventListener('change', applyKindPresets);
+    $('pd-club').addEventListener('change', () => { renderQmOptions($('pd-club').value, $('pd-qm').value); updatePlanPreview(); });
+    for (const id of ['pd-date', 'pd-start', 'pd-end', 'pd-courts', 'pd-repeat']) {
+      $(id).addEventListener('input', updatePlanPreview);
+      $(id).addEventListener('change', updatePlanPreview);
+    }
     // Suggest a code from the name until the owner types one
     let codeTouched = false;
     const codeSeed = Math.random(); // same digits while typing the name
@@ -567,7 +1258,10 @@ const Owner = (() => {
     });
     $('new-club-form').addEventListener('reset', () => { codeTouched = false; });
     document.addEventListener('keydown', e => {
-      if (e.key === 'Escape' && editingSession) closeSessionEdit();
+      // An app dialog (Dialog.confirm) on top handles its own Escape first
+      if (e.key !== 'Escape' || e.defaultPrevented || document.querySelector('.app-dialog-overlay')) return;
+      if (editingSession) closeSessionEdit();
+      if (planDialogOpen) closePlanDialog();
     });
   }
 
