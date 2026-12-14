@@ -36,6 +36,16 @@ const PlayerApp = (() => {
   let upcomingSessions = null;     // planned sessions (null = unavailable)
   let openSession = null;          // the club's session in progress
   let _openSessionReadAt = 0;
+  // ── Player accounts & RSVPs (007 — hidden until the SQL is run) ──
+  let accountsAvailable = false;
+  let pendingAccount = null;       // { login, password } chosen before the profile form
+  let accountMode = 'create';      // account screen: 'create' | 'signin'
+  let openedByQr = false;          // opened through the club QR (?club=CODE)
+  let rsvpAvailable = false;       // my_rsvps answered
+  let myRsvps = new Map();         // plan_id → { status, list_position }
+  let rsvpLists = new Map();       // plan_id → [{ player_id, name, is_member, status, list_position }]
+  const rsvpOpen = new Set();      // plans whose "who's going" list is expanded
+  const rsvpBusy = new Set();      // plans with a request in flight
   let inviteSub       = null;
   let matchReqSub     = null;
   let currency        = Money.DEFAULT_CURRENCY;
@@ -331,27 +341,34 @@ const PlayerApp = (() => {
     clubs = loadClubs();
     const codeFromUrl = new URLSearchParams(location.search).get('club');
     if (codeFromUrl) {
+      openedByQr = true;
       history.replaceState(null, '', location.pathname);
       const { club: found, message } = await addClubByCode(codeFromUrl);
       if (!found) return showClubScreen(message);
     }
 
     club = clubs.find(c => c.id === localStorage.getItem(CURRENT_CLUB_KEY)) || clubs[0] || null;
-    if (!club) return showClubScreen();
-    PlayerCloud.setClub(club.id);
-    currency = localStorage.getItem(currencyKey()) || Money.DEFAULT_CURRENCY;
-    linkedId = localStorage.getItem(linkKey()) || null;
-    renderClubHeader();
+    if (club) {
+      PlayerCloud.setClub(club.id);
+      currency = localStorage.getItem(currencyKey()) || Money.DEFAULT_CURRENCY;
+      linkedId = localStorage.getItem(linkKey()) || null;
+      renderClubHeader();
+    }
 
+    // New on this phone: account (or sign in) → profile → club, when the
+    // database has accounts; otherwise straight to the profile as before.
     if (!profile) {
+      if (!localStorage.getItem(ACCOUNT_KEY) && await PlayerCloud.accountsSupported()) return showWelcome();
       showScreen('screen-setup');
       return;
     }
+    if (!club) return showClubScreen();
     await enterClub();
   }
 
   /** Open the current club: linked → main screen; otherwise register / wait for approval. */
   async function enterClub() {
+    sessionStorage.removeItem(SIGNED_IN_FLAG);
     // Try to resolve link from cloud
     if (!linkedId && PlayerCloud.ready()) {
       linkedId = await PlayerCloud.getLinkedPlayerId(deviceId);
@@ -388,6 +405,303 @@ const PlayerApp = (() => {
     switchTab('queue');
   }
 
+  // ── Player accounts ───────────────────────────────────────
+  const ACCOUNT_KEY = 'bqm-account-login';
+  const ACCOUNT_TOKEN_KEY = 'bqm-account-token'; // secret: lets this phone update the account
+  const ACCOUNT_NUDGE_KEY = 'bqm-account-nudge-done';
+  const SIGNED_IN_FLAG = 'bqm-just-signed-in'; // sessionStorage: show the "signed in" note on the club screen
+  const accountLogin = () => localStorage.getItem(ACCOUNT_KEY);
+
+  function showWelcome() {
+    pendingAccount = null;
+    showScreen('screen-welcome');
+  }
+
+  function showAccountScreen(mode, error) {
+    accountMode = mode === 'signin' ? 'signin' : 'create';
+    const signin = accountMode === 'signin';
+    const set = (id, text) => { const el = document.getElementById(id); if (el) el.textContent = text; };
+    set('account-title', signin ? 'Sign in' : 'Create account');
+    set('account-subtitle', signin
+      ? 'Sign in to get your profile, clubs and history back on this phone.'
+      : "Next you'll set up your player profile.");
+    set('account-submit', signin ? 'Sign in' : 'Continue →');
+    set('account-error', error || '');
+    const confirmRow = document.getElementById('account-confirm-row');
+    if (confirmRow) confirmRow.hidden = signin;
+    const forgot = document.getElementById('account-forgot');
+    if (forgot) forgot.hidden = !signin;
+    const pw = document.getElementById('account-password');
+    if (pw) pw.autocomplete = signin ? 'current-password' : 'new-password';
+    showScreen('screen-account');
+    document.getElementById('account-login')?.focus();
+  }
+
+  function bindAccountForm() {
+    document.getElementById('account-form')?.addEventListener('submit', async e => {
+      e.preventDefault();
+      const errEl = document.getElementById('account-error');
+      const fail = msg => { if (errEl) errEl.textContent = msg; };
+      const login = PlayerAccount.normalizeLogin(document.getElementById('account-login')?.value);
+      const password = document.getElementById('account-password')?.value || '';
+      const loginErr = PlayerAccount.loginProblem(login);
+      if (loginErr) return fail(loginErr);
+
+      if (accountMode === 'create') {
+        const pwErr = PlayerAccount.passwordProblem(password, document.getElementById('account-confirm')?.value || '');
+        if (pwErr) return fail(pwErr);
+        fail('');
+        pendingAccount = { login, password };
+        showScreen('screen-setup'); // the account is created when the profile is saved
+        return;
+      }
+
+      if (!password) return fail('Enter your password.');
+      const btn = document.getElementById('account-submit');
+      if (btn) btn.disabled = true;
+      const { account, error } = await PlayerCloud.signIn(login, password);
+      if (btn) btn.disabled = false;
+      if (error) {
+        // The server's messages are written for players (locked account etc.)
+        return fail(error.code ? (error.message || 'Could not sign in.') : "Couldn't reach the server. Check your connection and try again.");
+      }
+      if (!account || typeof account.device_key !== 'string' || account.device_key.length < 8) {
+        return fail('Wrong login ID or password.');
+      }
+      applySignIn(account);
+    });
+  }
+
+  /** Become the account's phone: its device key, profile and clubs; links are found again per club. */
+  function applySignIn(account) {
+    const { profile: saved, clubs: savedClubs } = PlayerAccount.fromCloud(account.profile);
+    localStorage.setItem('deviceId', account.device_key);
+    if (saved) localStorage.setItem('playerProfile', JSON.stringify(saved));
+    else localStorage.removeItem('playerProfile');
+    localStorage.setItem(ACCOUNT_KEY, account.login);
+    if (account.token) localStorage.setItem(ACCOUNT_TOKEN_KEY, account.token);
+    localStorage.setItem(ACCOUNT_NUDGE_KEY, '1');
+    for (const key of Object.keys(localStorage)) {
+      if (key.startsWith('linkedPlayerId:') || key.startsWith('bqm-play-synced:')) localStorage.removeItem(key);
+    }
+    clubs = PlayerAccount.mergeClubs(loadClubs(), savedClubs);
+    saveClubs();
+    if (!clubs.some(c => c.id === localStorage.getItem(CURRENT_CLUB_KEY))) {
+      if (clubs[0]) localStorage.setItem(CURRENT_CLUB_KEY, clubs[0].id);
+      else localStorage.removeItem(CURRENT_CLUB_KEY);
+    }
+    sessionStorage.setItem(SIGNED_IN_FLAG, '1');
+    location.reload(); // start over as the account's phone (profile → migrateProfile on load)
+  }
+
+  /** Keep the account's copy of the profile (and club list) up to date. Errors are ignored. */
+  async function syncAccountProfile() {
+    if (!accountLogin() || !profile) return;
+    const token = localStorage.getItem(ACCOUNT_TOKEN_KEY);
+    if (!token) return;
+    try { await PlayerCloud.saveAccountProfile(token, PlayerAccount.forCloud(profile, clubs)); } catch { /* ignore */ }
+  }
+
+  /** Existing players: create an account for this phone from the profile tab. */
+  async function createAccountFromProfile() {
+    const login = PlayerAccount.normalizeLogin(document.getElementById('acct-login')?.value);
+    const password = document.getElementById('acct-password')?.value || '';
+    const problem = PlayerAccount.loginProblem(login)
+      || PlayerAccount.passwordProblem(password, document.getElementById('acct-confirm')?.value || '');
+    if (problem) return Dialog.alert({ title: 'Create account', message: problem });
+    const btn = document.getElementById('acct-create-btn');
+    if (btn) btn.disabled = true;
+    const res = await PlayerCloud.createAccount(login, password, deviceId, PlayerAccount.forCloud(profile, clubs));
+    if (btn) btn.disabled = false;
+    if (res.error) {
+      Dialog.alert({
+        title: "Couldn't create your account",
+        message: res.error.code ? (res.error.message || 'Please try again.') : "Couldn't reach the server. Check your connection and try again.",
+      });
+      return;
+    }
+    localStorage.setItem(ACCOUNT_KEY, res.login);
+    if (res.token) localStorage.setItem(ACCOUNT_TOKEN_KEY, res.token);
+    localStorage.setItem(ACCOUNT_NUDGE_KEY, '1');
+    Dialog.alert({ title: 'Account created', message: `Sign in as ${res.login} on any phone to get your clubs and history back.` });
+    renderProfileTab();
+  }
+
+  function openAccountCard() {
+    localStorage.setItem(ACCOUNT_NUDGE_KEY, '1');
+    switchTab('profile');
+    requestAnimationFrame(() => document.getElementById('account-card')?.scrollIntoView({ behavior: 'smooth', block: 'start' }));
+  }
+
+  function dismissAccountNudge() {
+    localStorage.setItem(ACCOUNT_NUDGE_KEY, '1');
+    renderQueueTab();
+  }
+
+  /** Shown until the player creates an account or says "Not now". */
+  function buildAccountBanner() {
+    if (!accountsAvailable || accountLogin() || !profile || localStorage.getItem(ACCOUNT_NUDGE_KEY)) return '';
+    return `<div class="account-banner">
+      🔐 Create an account so you can sign in on another phone and keep your history.
+      <div class="member-banner-actions">
+        <button class="btn-account-cta" onclick="PlayerApp.openAccountCard()">Create account</button>
+        <button class="btn-member-later" onclick="PlayerApp.dismissAccountNudge()">Not now</button>
+      </div>
+    </div>`;
+  }
+
+  function accountSectionHtml() {
+    const login = accountLogin();
+    if (login) {
+      return `<div class="section-block">
+        <h4>🔐 Account</h4>
+        <div class="profile-row"><span>Signed in as</span><span><strong>${esc(login)}</strong></span></div>
+        <p class="profile-note">Forgot your password? Ask your queue master to reset it.</p>
+        <button class="btn-outline-sm" onclick="PlayerApp.signOut()">Sign out of this phone</button>
+      </div>`;
+    }
+    if (!accountsAvailable) return '';
+    return `<div class="section-block account-card" id="account-card">
+      <h4>🔐 Create an account</h4>
+      <p class="profile-note">Sign in on another phone and keep your clubs and history.</p>
+      <div class="form-group">
+        <label for="acct-login">Login ID</label>
+        <input type="text" id="acct-login" placeholder="A username or your mobile number" maxlength="40"
+               autocomplete="username" autocapitalize="none" spellcheck="false">
+      </div>
+      <div class="form-group">
+        <label for="acct-password">Password</label>
+        <input type="password" id="acct-password" placeholder="At least 6 characters" maxlength="72" autocomplete="new-password">
+      </div>
+      <div class="form-group">
+        <label for="acct-confirm">Confirm password</label>
+        <input type="password" id="acct-confirm" maxlength="72" autocomplete="new-password">
+      </div>
+      <div class="account-card-actions">
+        <button class="btn-excl-add" id="acct-create-btn" onclick="PlayerApp.createAccountFromProfile()">Create account</button>
+      </div>
+    </div>`;
+  }
+
+  /** Remove this player's data from the phone (reset / sign out). */
+  function clearPhone() {
+    for (const key of Object.keys(localStorage)) {
+      if (['linkedPlayerId:', 'bqm-currency:', 'bqm-play-synced:', 'bqm-offer-dismissed:'].some(k => key.startsWith(k))) {
+        localStorage.removeItem(key);
+      }
+    }
+    for (const key of ['playerProfile', 'deviceId', CLUBS_KEY, CURRENT_CLUB_KEY, ACCOUNT_KEY, ACCOUNT_TOKEN_KEY, ACCOUNT_NUDGE_KEY]) {
+      localStorage.removeItem(key);
+    }
+  }
+
+  async function signOut() {
+    const login = accountLogin();
+    if (!login) return;
+    if (!(await Dialog.confirm({
+      title: 'Sign out of this phone?',
+      message: `Your profile and clubs are removed from this phone. Sign in again as ${login} — here or on any phone — to get everything back.`,
+      note: 'Forgot your password? Ask your queue master to reset it.',
+      confirmText: 'Sign out',
+      danger: true,
+    }))) return;
+    await syncAccountProfile(); // keep the latest profile and clubs on the account
+    clearPhone();
+    location.reload();
+  }
+
+  // ── RSVPs ─────────────────────────────────────────────────
+  async function loadRsvpLists() {
+    if (!upcomingSessions?.length) return;
+    const lists = await Promise.all(upcomingSessions.map(s => PlayerCloud.getRsvpList(s.id)));
+    upcomingSessions.forEach((s, i) => { if (lists[i]) rsvpLists.set(s.id, lists[i]); });
+  }
+
+  async function refreshRsvp(planId) {
+    const [mine, list] = await Promise.all([PlayerCloud.getMyRsvps(deviceId), PlayerCloud.getRsvpList(planId)]);
+    if (mine) myRsvps = mine;
+    if (list) rsvpLists.set(planId, list);
+  }
+
+  async function rsvp(planId) {
+    if (!planId || rsvpBusy.has(planId)) return;
+    rsvpBusy.add(planId);
+    renderQueueTab();
+    const { status, error } = await PlayerCloud.rsvpSession(deviceId, planId);
+    rsvpBusy.delete(planId);
+    if (error) {
+      Dialog.alert({ title: "Couldn't sign you up", message: error.message || 'Please try again.' });
+    } else {
+      toast(status === 'waitlist' ? "You're on the waitlist." : "You're going! See you there.");
+    }
+    await refreshRsvp(planId);
+    renderQueueTab();
+  }
+
+  async function cancelRsvp(planId) {
+    if (!planId || rsvpBusy.has(planId)) return;
+    if (!(await Dialog.confirm({
+      title: 'Cancel your spot?',
+      message: 'Your place goes to the next person on the list. You can sign up again later if there is room.',
+      confirmText: 'Cancel my spot',
+      cancelText: 'Keep it',
+    }))) return;
+    rsvpBusy.add(planId);
+    renderQueueTab();
+    const { error } = await PlayerCloud.cancelRsvp(deviceId, planId);
+    rsvpBusy.delete(planId);
+    if (error) Dialog.alert({ title: "Couldn't cancel", message: error.message || 'Please try again.' });
+    else toast('Spot cancelled.');
+    await refreshRsvp(planId);
+    renderQueueTab();
+  }
+
+  function toggleRsvpList(planId) {
+    if (!planId) return;
+    if (rsvpOpen.has(planId)) rsvpOpen.delete(planId); else rsvpOpen.add(planId);
+    renderQueueTab();
+  }
+
+  /** Count, my status, the button and the "who's going" list for one planned session. */
+  function rsvpHtml(s) {
+    const list = rsvpLists.get(s.id);
+    if (!list) return '';
+    const id = uid(s.id);
+    const going = list.filter(r => r.status === 'going');
+    const waiting = list.filter(r => r.status === 'waitlist');
+    const max = Number(s.max_players) || null;
+    const count = (max ? `${going.length}/${max} going` : `${going.length} going`)
+      + (waiting.length ? ` · ${waiting.length} on waitlist` : '');
+    const mine = myRsvps.get(s.id);
+    const mineHtml = !mine ? ''
+      : mine.status === 'waitlist'
+        ? `<span class="rsvp-mine waitlist">⏳ Waitlist #${max ? Math.max(1, mine.list_position - max) : mine.list_position}</span>`
+        : `<span class="rsvp-mine">✅ You're going</span>`;
+    const busy = rsvpBusy.has(s.id) ? 'disabled' : '';
+    let button = '';
+    if (linkedId && rsvpAvailable && id) {
+      button = mine
+        ? `<button class="btn-rsvp cancel" ${busy} onclick="PlayerApp.cancelRsvp('${id}')">Cancel</button>`
+        : max && going.length >= max
+          ? `<button class="btn-rsvp waitlist" ${busy} onclick="PlayerApp.rsvp('${id}')">Join waitlist</button>`
+          : `<button class="btn-rsvp" ${busy} onclick="PlayerApp.rsvp('${id}')">I'm going</button>`;
+    }
+    const person = r => `<li>${esc(r.name)}${r.is_member ? '<span class="member-star" title="Member" aria-label="Member">⭐</span>' : ''}</li>`;
+    const open = rsvpOpen.has(s.id);
+    return `
+      <div class="rsvp-line">
+        <span class="rsvp-count">👥 ${esc(count)}</span>
+        ${mineHtml}
+        ${button}
+      </div>
+      ${s.members_first ? '<div class="rsvp-note">⭐ Members get first spots</div>' : ''}
+      ${list.length && id ? `<button class="btn-rsvp-who" onclick="PlayerApp.toggleRsvpList('${id}')">${open ? "Hide who's going" : "Who's going"}</button>` : ''}
+      ${open && list.length ? `<div class="rsvp-who">
+        ${going.length ? `<div class="rsvp-who-title">Going</div><ol>${going.map(person).join('')}</ol>` : ''}
+        ${waiting.length ? `<div class="rsvp-who-title">Waitlist</div><ol>${waiting.map(person).join('')}</ol>` : ''}
+      </div>` : ''}`;
+  }
+
   // ── Clubs ─────────────────────────────────────────────────
   const CLUBS_KEY = 'bqm-clubs';
   const CURRENT_CLUB_KEY = 'bqm-current-club';
@@ -417,12 +731,19 @@ const PlayerApp = (() => {
     clubs = [...clubs.filter(c => c.id !== found.id), found];
     saveClubs();
     localStorage.setItem(CURRENT_CLUB_KEY, found.id);
+    syncAccountProfile(); // the account remembers the clubs for the next phone
     return { club: found };
   }
 
   function showClubScreen(message) {
     const err = document.getElementById('club-error');
     if (err) err.textContent = message || '';
+    const info = document.getElementById('club-info');
+    if (info) {
+      const signedIn = !!sessionStorage.getItem(SIGNED_IN_FLAG);
+      info.hidden = !signedIn;
+      info.textContent = signedIn ? "Signed in. Scan your club's QR or enter its code — your history comes back automatically." : '';
+    }
     const others = document.getElementById('club-list');
     if (others) {
       others.innerHTML = clubs.length
@@ -469,6 +790,7 @@ const PlayerApp = (() => {
     }))) return;
     clubs = clubs.filter(x => x.id !== clubId);
     saveClubs();
+    await syncAccountProfile();
     localStorage.removeItem(`linkedPlayerId:${clubId}`);
     localStorage.removeItem(`bqm-currency:${clubId}`);
     localStorage.removeItem(`bqm-play-synced:${clubId}`);
@@ -504,7 +826,8 @@ const PlayerApp = (() => {
         if (c) { currency = Money.normalize(c); localStorage.setItem(currencyKey(), currency); }
       }),
       PlayerCloud.getMemberBadges().then(m => { memberBadges = m || new Map(); }),
-      PlayerCloud.getUpcomingSessions().then(d => { upcomingSessions = d; }),
+      PlayerCloud.getUpcomingSessions().then(async d => { upcomingSessions = d; await loadRsvpLists(); }),
+      PlayerCloud.accountsSupported().then(v => { accountsAvailable = v; }),
       PlayerCloud.getOpenSession().then(d => { openSession = d; _openSessionReadAt = Date.now(); }),
     ];
     if (linkedId) {
@@ -527,6 +850,7 @@ const PlayerApp = (() => {
       jobs.push(PlayerCloud.getMyMatchRequest(linkedId).then(d => { myMatchRequest = d; }));
       jobs.push(PlayerCloud.getMyInvites(linkedId).then(d => { pendingInvites = d; }));
       jobs.push(PlayerCloud.getExclusions(deviceId).then(setExclusions));
+      jobs.push(PlayerCloud.getMyRsvps(deviceId).then(m => { rsvpAvailable = !!m; myRsvps = m || new Map(); }));
     }
     await Promise.allSettled(jobs);
     updateProfileHeader();
@@ -808,6 +1132,7 @@ const PlayerApp = (() => {
         });
       }
 
+      const submitBtn = e.target.querySelector('button[type="submit"]');
       const previous = profile ? { ...profile } : null;
       const next = {
         displayName,
@@ -827,10 +1152,30 @@ const PlayerApp = (() => {
         next.gameTypes = null;
         next.gamePriority = document.getElementById('setup-game-priority').value || null;
       }
+      // New account chosen on the welcome screen: create it with this profile
+      if (pendingAccount && !linkedId) {
+        if (submitBtn) submitBtn.disabled = true;
+        const res = await PlayerCloud.createAccount(pendingAccount.login, pendingAccount.password, deviceId,
+          PlayerAccount.forCloud(next, clubs));
+        if (submitBtn) submitBtn.disabled = false;
+        if (res.error) {
+          if (!['PGRST202', '42883'].includes(res.error.code)) {
+            showAccountScreen('create', res.error.message || "Couldn't create your account. Check your connection and try again.");
+            return;
+          }
+          // Database without accounts: carry on without one
+        } else {
+          localStorage.setItem(ACCOUNT_KEY, res.login);
+          if (res.token) localStorage.setItem(ACCOUNT_TOKEN_KEY, res.token);
+        }
+        pendingAccount = null;
+      }
+
       profile = next;
 
       localStorage.setItem('playerProfile', JSON.stringify(profile));
       updateProfileHeader();
+      syncAccountProfile();
 
       // Editing the profile of an approved player: nothing to register, but a
       // changed doubles side or play preference goes to the queue master's player list
@@ -840,6 +1185,9 @@ const PlayerApp = (() => {
         switchTab('profile');
         return;
       }
+
+      // No club yet: the club screen comes next (scan the QR or type the code)
+      if (!club) return showClubScreen();
 
       if (PlayerCloud.ready()) {
         const { error } = await PlayerCloud.submitJoinRequest(deviceId, profile);
@@ -1028,11 +1376,21 @@ const PlayerApp = (() => {
           <button class="btn-action btn-set" onclick="PlayerApp.openSetRequestModal()">🎯 Request a Set</button>
         </div>`;
 
+    // A session is on and I'm not in it yet (QR scan or opening the app): one tap to join
+    const sessionOnHtml = linkedId && openSession && !inQueue && !inMatch && !pendingQueueReq && !myMatchRequest && !membersOnlyBlocked
+      ? `<div class="session-on-card">
+          <div class="session-on-title">🏸 ${esc(openSession.name || 'Open play')} is on</div>
+          <div class="session-on-text">${openedByQr ? 'Welcome! ' : ''}Ask the queue master to put you in the queue.</div>
+          <button class="btn-action btn-join" onclick="PlayerApp.requestJoinQueue()">✋ Join the queue</button>
+        </div>`
+      : '';
+
     el.innerHTML = `
       <div class="tab-scroll">
         ${inviteBannersHtml}
         ${myReqHtml}
-        ${buildMemberBanner()}
+        ${sessionOnHtml}
+        ${buildAccountBanner() || buildMemberBanner()}
         ${inMatch ? `
           <div class="status-banner playing">
             🎾 You are currently playing!
@@ -1111,7 +1469,7 @@ const PlayerApp = (() => {
           <div class="session-price">${esc(price)}</div>
           ${s.members_only && walkIn
             ? '<button class="session-members-link" onclick="PlayerApp.openOffer()">Members only — become a member to join</button>'
-            : ''}
+            : rsvpHtml(s)}
         </div>
       </div>`;
     }).join('');
@@ -1347,6 +1705,7 @@ const PlayerApp = (() => {
         if (actionRow) {
           actionRow.innerHTML = `<div class="pending-queue-notice">⏳ Queue request sent — waiting for queue master…</div>`;
         }
+        document.querySelector('.session-on-card')?.remove();
         toast('Request sent! Waiting for queue master.');
       });
   }
@@ -1802,6 +2161,8 @@ const PlayerApp = (() => {
           <button class="btn-outline-sm danger" onclick="PlayerApp.resetProfile()">🗑 Reset App</button>
         </div>
 
+        ${accountSectionHtml()}
+
         ${exclusionsSectionHtml()}
       </div>`;
   }
@@ -1884,18 +2245,17 @@ const PlayerApp = (() => {
   }
 
   async function resetProfile() {
+    const login = accountLogin();
     if (!(await Dialog.confirm({
       title: 'Reset this app?',
-      message: 'Clears your profile and clubs from this phone. You will need to join your clubs again and be re-approved by each queue master.',
+      message: login
+        ? `Clears your profile and clubs from this phone. Sign in again as ${login} to get everything back.`
+        : 'Clears your profile and clubs from this phone. You will need to join your clubs again and be re-approved by each queue master.',
       confirmText: 'Reset app',
       danger: true,
     }))) return;
-    for (const key of Object.keys(localStorage)) {
-      if (['linkedPlayerId:', 'bqm-currency:', 'bqm-play-synced:', 'bqm-offer-dismissed:'].some(k => key.startsWith(k))) {
-        localStorage.removeItem(key);
-      }
-    }
-    for (const key of ['playerProfile', 'deviceId', CLUBS_KEY, CURRENT_CLUB_KEY]) localStorage.removeItem(key);
+    await syncAccountProfile();
+    clearPhone();
     location.reload();
   }
 
@@ -1921,7 +2281,7 @@ const PlayerApp = (() => {
   }
 
   return {
-    init, bindSetupForm, bindClubForm,
+    init, bindSetupForm, bindClubForm, bindAccountForm,
     switchClub, leaveClub, joinAnotherClub, showClubScreen,
     switchTab,
     requestJoinQueue, requestLeaveQueue,
@@ -1930,6 +2290,8 @@ const PlayerApp = (() => {
     respondToInvite, cancelMyMatchRequest,
     addExclusion, removeExclusion,
     openOffer, dismissOffer,
+    showWelcome, showAccountScreen, createAccountFromProfile, openAccountCard, dismissAccountNudge, signOut,
+    rsvp, cancelRsvp, toggleRsvpList,
     editProfile, resetProfile,
   };
 })();
@@ -1937,5 +2299,6 @@ const PlayerApp = (() => {
 document.addEventListener('DOMContentLoaded', () => {
   PlayerApp.bindSetupForm();
   PlayerApp.bindClubForm();
+  PlayerApp.bindAccountForm();
   PlayerApp.init();
 });

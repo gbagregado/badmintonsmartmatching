@@ -27,6 +27,7 @@ const Cloud = (() => {
   let _onRequestsCallback = null;
   let _onErrorCallback = null;
   let _onAuthCallback = null;
+  let _onRsvpCallback = null;
   let _channel = null;
   let _channel2 = null;
 
@@ -90,6 +91,7 @@ const Cloud = (() => {
   function onRequestsChange(callback) { _onRequestsCallback = callback; }
   function onError(callback) { _onErrorCallback = callback; }
   function onAuthChange(callback) { _onAuthCallback = callback; }
+  function onRsvpChange(callback) { _onRsvpCallback = callback; }
 
   /** Table doesn't exist, or the API's schema cache doesn't know it yet. */
   function isMissingTable(error) {
@@ -624,6 +626,9 @@ const Cloud = (() => {
     _channel2 = supabase.channel(`badminton-extra-${club.id}`)
       .on('postgres_changes', { event: '*', schema: 'public', table: 'memberships', filter }, data('memberships'))
       .on('postgres_changes', { event: '*', schema: 'public', table: 'session_plans', filter }, data('session_plans'))
+      .on('postgres_changes', { event: '*', schema: 'public', table: 'session_rsvps', filter }, () => {
+        if (_onRsvpCallback) _onRsvpCallback();
+      })
       // No club column; row-level security only delivers this club's rows to its QMs
       .on('postgres_changes', { event: '*', schema: 'public', table: 'player_exclusions' }, () => {
         notify('player_exclusions');
@@ -1036,6 +1041,30 @@ const Cloud = (() => {
     return true;
   }
 
+  // ── Player accounts & RSVPs (007) ─────────────────────────
+  /** Who's going to a planned session, in order (going first, then the waitlist), or null. */
+  async function getPlanRsvps(planId) {
+    if (!isConnected() || !planId) return null;
+    const { data, error } = await supabase.rpc('plan_rsvp_list', { p_plan_id: planId });
+    if (error) { console.warn('[Cloud] plan_rsvp_list:', error.message); return null; }
+    return data.map(r => ({ playerId: r.player_id, name: r.name, isMember: r.is_member, status: r.status, position: r.list_position }));
+  }
+
+  /** { playerId: login } for players of this club who have an app account, or null. */
+  async function getPlayerLogins() {
+    if (!isConnected()) return null;
+    const { data, error } = await supabase.rpc('club_player_logins', { p_club_id: club.id });
+    if (error) { console.warn('[Cloud] club_player_logins:', error.message); return null; }
+    return Object.fromEntries(data.map(r => [r.player_id, r.login]));
+  }
+
+  /** Set a new app password for a player (forgotten password). Returns { login } or { error }. */
+  async function resetPlayerPassword(playerId, newPassword) {
+    if (!isConnected()) return { error: { message: 'Offline' } };
+    const { data, error } = await supabase.rpc('reset_player_password', { p_player_id: playerId, p_new_password: newPassword });
+    return error ? { error } : { login: data };
+  }
+
   // ── Memberships & session plans (006) ─────────────────────
   function mapMembershipFromDB(r) {
     return {
@@ -1073,6 +1102,7 @@ const Cloud = (() => {
       courtCount: r.court_count, entranceFee: Number(r.entrance_fee),
       memberEntranceFee: r.member_entrance_fee == null ? null : Number(r.member_entrance_fee),
       shuttleCost: Number(r.shuttle_cost), assignedQm: r.assigned_qm || null, notes: r.notes || null,
+      maxPlayers: r.max_players ?? null, membersFirst: !!r.members_first,
     };
   }
 
@@ -1099,9 +1129,10 @@ const Cloud = (() => {
   return {
     init, isConnected, isOnline, testConnection,
     getClub, setClub, getMyClubs,
-    onChange, onRequestsChange, onError, onAuthChange, subscribe, unsubscribe,
+    onChange, onRequestsChange, onError, onAuthChange, onRsvpChange, subscribe, unsubscribe,
     getUser, signIn, signUp, signOut,
     getExclusionRows, decideExclusion, addMembership,
+    getPlanRsvps, getPlayerLogins, resetPlayerPassword,
     getPlayers, addPlayer, updatePlayer, removePlayer, upsertPlayerBatch,
     getCourts, setCourts, updateCourt,
     getQueue, setQueue, enqueue, dequeue, clearQueue,

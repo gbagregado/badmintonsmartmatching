@@ -375,13 +375,90 @@ const PlayerCloud = (() => {
     return firstRow(data);
   }
 
+  // ── Player accounts (007) ──────────────────────────────────
+  // Not Supabase Auth: a login ID + password that stores this phone's device
+  // key and profile, so another phone can sign in and get both back.
+  // Creating or signing in returns a secret token; only it can update the account.
+  let _accounts = null; // Promise<boolean>, cached
+
+  /** Does the database have player accounts? (A harmless probe: updates no row.) */
+  function accountsSupported() {
+    if (!sb) return Promise.resolve(false);
+    if (!_accounts) {
+      _accounts = sb.rpc('save_player_profile', { p_token: 'probe-no-such-token', p_profile: null })
+        .then(({ error }) => {
+          if (error) { warnOnce('player accounts', error); return false; }
+          return true;
+        }, () => false);
+    }
+    return _accounts;
+  }
+
+  /** → { login, token } or { error } */
+  async function createAccount(login, password, deviceKey, profile) {
+    if (!sb) return { error: { message: 'No connection' } };
+    const { data, error } = await sb.rpc('create_player_account', {
+      p_login: login, p_password: password, p_device_key: deviceKey, p_profile: profile,
+    });
+    if (error) return { error };
+    const row = firstRow(data);
+    if (!row?.login) return { error: { code: 'P0000', message: "Couldn't create your account. Please try again." } };
+    return { login: row.login, token: row.token || null };
+  }
+
+  /** → { account: { device_key, profile, login, token } } — account null = wrong login or password — or { error } */
+  async function signIn(login, password) {
+    if (!sb) return { error: { message: 'No connection' } };
+    const { data, error } = await sb.rpc('sign_in_player', { p_login: login, p_password: password });
+    if (error) return { error };
+    return { account: firstRow(data) };
+  }
+
+  /** Keep the account's copy of the profile up to date; errors are ignored. */
+  async function saveAccountProfile(token, profile) {
+    if (!sb || !token) return false;
+    const { data, error } = await sb.rpc('save_player_profile', { p_token: token, p_profile: profile });
+    if (error) { warnOnce('save_player_profile', error); return false; }
+    return !!data;
+  }
+
+  // ── RSVPs (007) ───────────────────────────────────────────
+  /** [{ player_id, name, is_member, status, list_position, rsvp_at }] or null if unavailable. */
+  async function getRsvpList(planId) {
+    if (!sb) return null;
+    const { data, error } = await sb.rpc('plan_rsvp_list', { p_plan_id: planId });
+    if (error) { warnOnce('plan_rsvp_list', error); return null; }
+    return data || [];
+  }
+
+  /** Map plan_id → { status, list_position }, or null if unavailable. */
+  async function getMyRsvps(deviceId) {
+    if (!ready()) return null;
+    const { data, error } = await sb.rpc('my_rsvps', { p_club_id: clubId, p_device_id: deviceId });
+    if (error) { warnOnce('my_rsvps', error); return null; }
+    return new Map((data || []).map(r => [r.plan_id, { status: r.status, list_position: r.list_position }]));
+  }
+
+  /** → { status: 'going' | 'waitlist' } or { error } (server messages are written for players) */
+  async function rsvpSession(deviceId, planId) {
+    if (!ready()) return { error: { message: 'No connection' } };
+    const { data, error } = await sb.rpc('rsvp_session', { p_club_id: clubId, p_device_id: deviceId, p_plan_id: planId });
+    return error ? { error } : { status: data };
+  }
+
+  async function cancelRsvp(deviceId, planId) {
+    if (!ready()) return { error: { message: 'No connection' } };
+    const { error } = await sb.rpc('cancel_rsvp', { p_club_id: clubId, p_device_id: deviceId, p_plan_id: planId });
+    return { error };
+  }
+
   // ── Sessions ──────────────────────────────────────────────
   /** Planned sessions from 12 h ago to 14 days ahead (not cancelled); null if unavailable. */
   async function getUpcomingSessions() {
     if (!ready()) return null;
     const now = Date.now();
     const { data, error } = await scoped(sb.from('session_plans')
-      .select('id, title, kind, members_only, starts_at, ends_at, entrance_fee, member_entrance_fee'))
+      .select('*'))  // * : max_players / members_first (007) when present
       .eq('cancelled', false)
       .gte('starts_at', new Date(now - 12 * 3600000).toISOString())
       .lte('starts_at', new Date(now + 14 * 86400000).toISOString())
@@ -538,6 +615,8 @@ const PlayerCloud = (() => {
     getExclusions, requestExclusion, withdrawExclusion, getPlayerDevices,
     getMyMembership, getMemberBadges, getMemberOffer, getVisitSummary,
     getUpcomingSessions, getOpenSession,
+    accountsSupported, createAccount, signIn, saveAccountProfile,
+    getRsvpList, getMyRsvps, rsvpSession, cancelRsvp,
     getPlayer, getAllPlayers, getCurrency,
     getQueue, getActiveMatches, getPlayerMatches, getCompletedMatchCount, getRecentFinishedMatches,
     getRatingHistory,

@@ -291,7 +291,16 @@ const OwnerLib = (() => {
     return Array.from({ length: n }, (_, i) => addDaysISO(dateISO, i * 7));
   }
 
+  /** RSVPs → spots: up to max_players are going, the rest wait. No limit (null/0) = all going. */
+  function rsvpCounts(count, maxPlayers) {
+    const n = Math.max(0, Math.floor(Number(count)) || 0);
+    const max = Math.floor(Number(maxPlayers)) || 0;
+    if (maxPlayers == null || max <= 0) return { going: n, waitlist: 0 };
+    return { going: Math.min(n, max), waitlist: Math.max(0, n - max) };
+  }
+
   return {
+    rsvpCounts,
     normalizeCode, isValidCode, suggestCode, rent, monthRange, formatHours,
     mapSessionRow, mapClubRow, sessionTotals, toCsv, round2,
     parseISODate, addDaysISO, MEMBERSHIP_PLANS, EXPIRING_DAYS, planMonths, planEndDate,

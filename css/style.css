@@ -1055,3 +1055,7 @@ input[type="range"]::-webkit-slider-thumb {
 .ses-check input { width: auto; accent-color: var(--accent); }
 .req-hint { color: var(--text-muted); font-size: .78rem; font-weight: 400; }
 #player-dialog .dialog { max-width: 560px; }
+.rsvp-row { display: flex; align-items: center; gap: 10px; padding: 6px 0; border-bottom: 1px solid var(--border); }
+.rsvp-pos { color: var(--text-muted); font-size: .8rem; width: 22px; text-align: right; }
+.rsvp-name { flex: 1; }
+#rsvp-dialog h4 { font-size: .9rem; margin-bottom: 6px; }

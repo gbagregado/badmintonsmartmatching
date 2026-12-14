@@ -19,6 +19,7 @@ const App = (() => {
         updateSyncBadge();
         renderAuth();
       });
+      Cloud.onRsvpChange(() => loadRsvps());
       // Coalesce bursts of realtime events (one finished match = several row changes)
       let pullTimer = null;
       Cloud.onChange((table) => {
@@ -1040,7 +1041,37 @@ const App = (() => {
     applyMembershipPlan();
     document.getElementById('pd-m-amount').value = '';
     document.getElementById('pd-m-add').textContent = m ? 'Renew' : 'Add membership';
+    // App account (007)
+    const loginEl = document.getElementById('pd-login');
+    loginEl.textContent = '';
+    document.getElementById('pd-reset').style.display = 'none';
+    if (typeof Cloud !== 'undefined' && Cloud.isConnected()) {
+      Cloud.getPlayerLogins().then(logins => {
+        if (!logins || _editingPlayerId !== id) return;
+        const login = logins[id];
+        loginEl.textContent = login ? `App login: ${login}` : 'No app account yet';
+        document.getElementById('pd-reset').style.display = login ? '' : 'none';
+      });
+    }
     document.getElementById('player-dialog').classList.add('open');
+  }
+
+  /** Forgotten password: set a temporary one and show it to read out to the player. */
+  async function resetPlayerPassword() {
+    const id = _editingPlayerId;
+    if (!id) return;
+    const name = playerName(id, DB.get());
+    if (!(await Dialog.confirm({
+      title: `Reset ${name}'s app password?`,
+      message: 'A new temporary password is created. Give it to the player; they can sign in with it on any phone.',
+      confirmText: 'Reset password',
+    }))) return;
+    const alphabet = 'abcdefghjkmnpqrstuvwxyz23456789'; // no look-alikes (l/1, o/0)
+    const bytes = crypto.getRandomValues(new Uint8Array(8));
+    const temp = Array.from(bytes, b => alphabet[b % alphabet.length]).join('');
+    const { login, error } = await Cloud.resetPlayerPassword(id, temp);
+    if (error) return toast(`Couldn't reset: ${error.message}`, 'error');
+    Dialog.alert({ title: 'New password', message: `Login ID: ${login}`, details: [`Password: ${temp}`], note: 'Tell the player; it is not shown again.' });
   }
 
   function closePlayerDialog() {
@@ -1893,7 +1924,62 @@ const App = (() => {
         <span>Charged <strong>${esc(money(charged))}</strong></span>
         <span>Collected <strong class="money-paid">${esc(money(collected))}</strong></span>
       </div>
+      ${s.planId ? `<button class="btn btn-outline btn-sm" onclick="App.openRsvpDialog()" title="Who said they're coming">📋 Going${_rsvps.planId === s.planId ? ` (${_rsvps.list.filter(r => r.status === 'going').length})` : ''}</button>` : ''}
       <button class="btn btn-outline btn-sm" onclick="App.endSession()">■ End session</button>`;
+    if (s.planId && _rsvps.planId !== s.planId && !_rsvps.loading) loadRsvps();
+  }
+
+  // ── RSVPs of the planned session that's running ──
+  let _rsvps = { planId: null, list: [], loading: false };
+
+  async function loadRsvps() {
+    const planId = DB.get().session?.planId;
+    if (!planId || typeof Cloud === 'undefined' || !Cloud.isConnected()) return;
+    _rsvps.loading = true;
+    const list = await Cloud.getPlanRsvps(planId);
+    _rsvps = { planId, list: list || [], loading: false };
+    renderSessionBar(DB.get());
+    if (document.getElementById('rsvp-dialog')?.classList.contains('open')) renderRsvpDialog();
+  }
+
+  function openRsvpDialog() {
+    renderRsvpDialog();
+    document.getElementById('rsvp-dialog').classList.add('open');
+    loadRsvps();
+  }
+
+  function closeRsvpDialog() {
+    document.getElementById('rsvp-dialog').classList.remove('open');
+  }
+
+  function renderRsvpDialog() {
+    const db = DB.get();
+    const el = document.getElementById('rsvp-list');
+    if (!el) return;
+    const queued = new Set(db.queue.map(q => q.id));
+    const playing = new Set(db.activeMatches.flatMap(m => [...m.teamA, ...m.teamB]));
+    const row = r => {
+      const here = playing.has(r.playerId) ? '<span class="badge playing">Playing</span>'
+        : queued.has(r.playerId) ? '<span class="badge queued">In queue</span>'
+        : `<button class="btn btn-xs btn-queue" data-action="rsvp-queue" data-id="${esc(r.playerId)}">+ Queue (arrived)</button>`;
+      return `<div class="rsvp-row">
+        <span class="rsvp-pos">${r.position}</span>
+        <span class="rsvp-name">${esc(r.name)}${r.isMember ? ' <span class="member-star" title="Member">⭐</span>' : ''}</span>
+        ${here}
+      </div>`;
+    };
+    const going = _rsvps.list.filter(r => r.status === 'going');
+    const waitlist = _rsvps.list.filter(r => r.status === 'waitlist');
+    el.innerHTML = !_rsvps.list.length
+      ? '<div class="empty-state">Nobody has signed up in the player app yet.</div>'
+      : `<h4>Going (${going.length})</h4>${going.map(row).join('')}
+         ${waitlist.length ? `<h4 style="margin-top:14px">Waitlist (${waitlist.length})</h4>${waitlist.map(row).join('')}` : ''}`;
+  }
+
+  async function queueFromRsvp(playerId) {
+    if (!DB.get().players.some(p => p.id === playerId)) return toast('Unknown player — refresh and try again', 'warning');
+    await enqueuePlayer(playerId);
+    renderRsvpDialog();
   }
 
   function openSessionDialog() {
@@ -1941,7 +2027,18 @@ const App = (() => {
     document.getElementById('ses-kind').value = plan?.kind || 'open';
     document.getElementById('ses-members-only').checked = !!plan?.membersOnly;
     document.getElementById('ses-auto-match').checked = plan ? plan.autoMatch !== false : true;
-    document.getElementById('ses-plan-note').textContent = plan?.notes ? `Owner's note: ${plan.notes}` : '';
+    const note = document.getElementById('ses-plan-note');
+    note.textContent = plan?.notes ? `Owner's note: ${plan.notes}` : '';
+    if (plan && typeof Cloud !== 'undefined') {
+      Cloud.getPlanRsvps(plan.id).then(list => {
+        if (!list || pickedSessionSource().plan?.id !== plan.id) return;
+        const going = list.filter(r => r.status === 'going').length;
+        const wait = list.length - going;
+        note.textContent = [plan.notes ? `Owner's note: ${plan.notes}` : '',
+          `${going}${plan.maxPlayers ? `/${plan.maxPlayers}` : ''} signed up in the app${wait ? ` · ${wait} on the waitlist` : ''}`]
+          .filter(Boolean).join(' · ');
+      });
+    }
   }
 
   /** Kind presets: members → members only; tournament / clinic → you set the games. */
@@ -2362,6 +2459,7 @@ const App = (() => {
     'remove-player':    d => confirmRemovePlayer(d.id),
     'cycle-gender':     d => cycleGender(d.id),
     'edit-player':      d => openPlayerDialog(d.id),
+    'rsvp-queue':       d => queueFromRsvp(d.id),
     'excl-approve':     d => decideExclusion(d.key, 'approved'),
     'excl-decline':     d => decideExclusion(d.key, 'declined'),
     'move-up':          d => moveInQueue(d.id, -1),
@@ -2519,7 +2617,7 @@ const App = (() => {
     refreshMatchRequests, approveMatchRequestSet, rejectMatchRequestSet, refreshAllRequests,
     saveSettings, previewCurrency, exportData, importData, resetData, loadDemoData,
     signIn, signUp, signOut, switchClub,
-    closePlayerDialog, savePlayerDialog, togglePriority, applyMembershipPlan, addMembershipFromDialog,
+    closePlayerDialog, savePlayerDialog, resetPlayerPassword, openRsvpDialog, closeRsvpDialog, togglePriority, applyMembershipPlan, addMembershipFromDialog,
     openSessionDialog, applySessionSchedule, applySessionKind, closeSessionDialog, confirmStartSession, endSession,
     saveSchedule, resetScheduleForm,
     loadSessions, clearSessionFilters, closeSessionReport, exportSessionCsv,

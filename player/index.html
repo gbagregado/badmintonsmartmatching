@@ -21,6 +21,49 @@
     <span>Loading…</span>
   </div>
 
+  <!-- ══ Welcome Screen (new on this phone) ═════════════════ -->
+  <div id="screen-welcome" class="screen">
+    <div class="setup-header">
+      <div class="setup-emoji">🏸</div>
+      <h2>Welcome!</h2>
+      <p>Join the queue, see your games and keep your stats — on any phone.</p>
+    </div>
+    <div class="welcome-actions">
+      <button type="button" class="btn-submit" onclick="PlayerApp.showAccountScreen('create')">Create account</button>
+      <button type="button" class="btn-secondary" onclick="PlayerApp.showAccountScreen('signin')">I have an account — sign in</button>
+    </div>
+    <p class="welcome-note">With an account you can sign in on another phone and keep your clubs and history.</p>
+  </div>
+
+  <!-- ══ Account Screen (create / sign in) ═══════════════════ -->
+  <div id="screen-account" class="screen">
+    <div class="setup-header">
+      <div class="setup-emoji">🔐</div>
+      <h2 id="account-title">Create account</h2>
+      <p id="account-subtitle">Next you'll set up your player profile.</p>
+    </div>
+    <form id="account-form" novalidate>
+      <div class="form-group">
+        <label for="account-login">Login ID</label>
+        <input type="text" id="account-login" placeholder="e.g. ann.cruz or 09171234567" maxlength="40"
+               autocomplete="username" autocapitalize="none" spellcheck="false">
+        <div class="weight-hint">A username or your mobile number.</div>
+      </div>
+      <div class="form-group">
+        <label for="account-password">Password</label>
+        <input type="password" id="account-password" placeholder="At least 6 characters" maxlength="72" autocomplete="new-password">
+      </div>
+      <div class="form-group" id="account-confirm-row">
+        <label for="account-confirm">Confirm password</label>
+        <input type="password" id="account-confirm" maxlength="72" autocomplete="new-password">
+      </div>
+      <div id="account-error" class="club-error" role="alert"></div>
+      <button type="submit" class="btn-submit" id="account-submit">Continue →</button>
+      <p class="welcome-note" id="account-forgot" hidden>Forgot your password? Ask your queue master to reset it.</p>
+      <button type="button" class="btn-link" onclick="PlayerApp.showWelcome()">← Back</button>
+    </form>
+  </div>
+
   <!-- ══ Club Screen (choose club by code) ═══════════════════ -->
   <div id="screen-club" class="screen">
     <div class="setup-header">
@@ -34,6 +77,7 @@
         <input type="text" id="club-code" class="club-code-input" placeholder="e.g. SMASH7"
                maxlength="12" autocomplete="off" autocapitalize="characters" spellcheck="false">
       </div>
+      <div id="club-info" class="club-info" hidden></div>
       <div id="club-error" class="club-error" role="alert"></div>
       <button type="submit" class="btn-submit">Join Club →</button>
     </form>
@@ -250,6 +294,7 @@
   <script src="/player/js/player-cloud.js"></script>
   <script src="/player/js/player-tips.js"></script>
   <script src="/player/js/player-stats.js"></script>
+  <script src="/player/js/player-account.js"></script>
   <script src="/player/js/player-app.js"></script>
 
   <script>

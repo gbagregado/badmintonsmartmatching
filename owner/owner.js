@@ -28,6 +28,10 @@ const Owner = (() => {
   let planSessionsKnown = true;
   let planDialogOpen = false;
   let editingPlanId = null;
+  let rsvpCountByPlan = new Map(); // plan id → number of RSVPs
+  let rsvpsKnown = false;          // session_rsvps readable (007 run)
+  let rsvpPlanId = null;           // plan whose "Who's going" dialog is open
+  let rsvpList = [];
   let currency = Money.normalize(localStorage.getItem(CURRENCY_KEY));
 
   const $ = id => document.getElementById(id);
@@ -45,6 +49,7 @@ const Owner = (() => {
   const localHHMM = d => `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`;
   const fmtDay = iso => (iso ? new Date(`${iso}T00:00:00`).toLocaleDateString([], { month: 'short', day: 'numeric', year: 'numeric' }) : '—');
   const SQL_006 = '006_members_and_play_profiles.sql';
+  const SQL_007 = '007_player_accounts_and_rsvp.sql';
 
   function isMissing(error) {
     return !!error && (error.code === 'PGRST205' || error.code === 'PGRST202' || error.code === '42P01'
@@ -140,7 +145,7 @@ const Owner = (() => {
     await sb.auth.signOut();
     user = null;
     clubs = []; sessions = []; rentPayments = [];
-    memberships = []; plans = []; planSessions = new Map(); offers = new Map();
+    memberships = []; plans = []; planSessions = new Map(); offers = new Map(); rsvpCountByPlan = new Map();
     playersByClub.clear();
     await route();
   }
@@ -823,7 +828,37 @@ const Owner = (() => {
         planSessions.get(s.plan_id).push(s);
       }
     }
+    await loadRsvpCounts(ids);
     renderPlans();
+  }
+
+  /** RSVP counts for these plans: one select of plan ids, paged past the 1000-row cap. */
+  async function loadRsvpCounts(ids) {
+    rsvpCountByPlan = new Map();
+    if (!ids.length) { rsvpsKnown = !plansError && plans.some(p => 'max_players' in p); return; }
+    const PAGE = 1000;
+    for (let i = 0; i < ids.length; i += 100) {
+      for (let from = 0; ; from += PAGE) {
+        const res = await sb.from('session_rsvps').select('plan_id')
+          .in('plan_id', ids.slice(i, i + 100)).order('plan_id').order('player_id').range(from, from + PAGE - 1);
+        if (res.error) {
+          rsvpsKnown = false;
+          rsvpCountByPlan = new Map();
+          if (!isMissing(res.error)) toast(`Could not load RSVPs: ${errText(res.error, SQL_007)}`, 'error');
+          return;
+        }
+        for (const r of res.data) rsvpCountByPlan.set(r.plan_id, (rsvpCountByPlan.get(r.plan_id) || 0) + 1);
+        if (res.data.length < PAGE) break;
+      }
+    }
+    rsvpsKnown = true;
+  }
+
+  function rsvpSummary(p) {
+    const n = rsvpCountByPlan.get(p.id) || 0;
+    const max = p.max_players == null ? null : Number(p.max_players);
+    const c = OwnerLib.rsvpCounts(n, max);
+    return (max ? `${c.going}/${max} going` : `${c.going} going`) + (c.waitlist ? ` · ${c.waitlist} waitlist` : '');
   }
 
   const planStatusOf = p => OwnerLib.planStatus(p, planSessions.get(p.id), Date.now());
@@ -854,8 +889,12 @@ const Owner = (() => {
             <span class="owner-tag owner-kind-${esc(p.kind)}">${esc(OwnerLib.kindLabel(p.kind))}</span>
             ${p.members_only ? '<span class="owner-tag owner-tag-members">members only</span>' : ''}
             ${p.auto_match === false ? '<span class="owner-tag">auto-match off</span>' : ''}
+            ${p.members_first ? '<span class="owner-tag owner-tag-members">members first</span>' : ''}
           </div>
           ${p.notes ? `<div class="owner-sub">${esc(p.notes)}</div>` : ''}</td>
+        <td>${rsvpsKnown
+          ? `${esc(rsvpSummary(p))}<div><button class="btn btn-outline btn-xs" data-action="show-rsvps" data-id="${esc(p.id)}">Who's going</button></div>`
+          : `<span class="owner-sub">${p.max_players ? `limit ${esc(p.max_players)}` : '—'}</span>`}</td>
         <td class="num">${esc(Number(p.court_count) || 0)}</td>
         <td class="num">${esc(money(p.entrance_fee))}${p.member_entrance_fee != null ? `<div class="owner-sub">members ${esc(money(p.member_entrance_fee))}</div>` : ''}</td>
         <td class="num">${esc(money(p.shuttle_cost))}</td>
@@ -870,8 +909,8 @@ const Owner = (() => {
     if (plansError) {
       msg.style.display = '';
       msg.textContent = `Could not load the schedule: ${errText(plansError, SQL_006)}`;
-      $('plans-upcoming-body').innerHTML = '<tr><td colspan="9">—</td></tr>';
-      $('plans-past-body').innerHTML = '<tr><td colspan="9">—</td></tr>';
+      $('plans-upcoming-body').innerHTML = '<tr><td colspan="10">—</td></tr>';
+      $('plans-past-body').innerHTML = '<tr><td colspan="10">—</td></tr>';
       return;
     }
     msg.style.display = 'none';
@@ -884,9 +923,9 @@ const Owner = (() => {
     }
     past.reverse();
     $('plans-upcoming-body').innerHTML = upcoming.map(planRowHtml).join('')
-      || '<tr><td colspan="9">Nothing planned. Use “Plan a session” to schedule one.</td></tr>';
+      || '<tr><td colspan="10">Nothing planned. Use “Plan a session” to schedule one.</td></tr>';
     $('plans-past-body').innerHTML = past.map(planRowHtml).join('')
-      || '<tr><td colspan="9">No planned sessions in the past 30 days.</td></tr>';
+      || '<tr><td colspan="10">No planned sessions in the past 30 days.</td></tr>';
   }
 
   function renderQmOptions(clubId, selected) {
@@ -910,6 +949,8 @@ const Owner = (() => {
     $('pd-name').value = plan?.title || '';
     $('pd-members-only').checked = plan ? !!plan.members_only : false;
     $('pd-auto-match').checked = plan ? plan.auto_match !== false : true;
+    $('pd-members-first').checked = !!plan?.members_first;
+    $('pd-max-players').value = plan?.max_players ?? '';
     let start = plan ? new Date(plan.starts_at) : null;
     let end = plan?.ends_at ? new Date(plan.ends_at) : null;
     if (copy) {
@@ -978,7 +1019,13 @@ const Owner = (() => {
     const memberFee = memberFeeRaw === '' ? null : Number(memberFeeRaw);
     const shuttle = Number($('pd-shuttle').value);
     const notes = $('pd-notes').value.trim().slice(0, 500) || null;
+    const maxRaw = $('pd-max-players').value.trim();
+    const maxPlayers = maxRaw === '' ? null : Number(maxRaw);
+    const membersFirst = $('pd-members-first').checked;
     if (!clubId) return toast('Choose a club', 'warning');
+    if (maxPlayers != null && !(Number.isInteger(maxPlayers) && maxPlayers >= 2 && maxPlayers <= 200)) {
+      return toast('Player limit must be 2–200, or blank for no limit', 'warning');
+    }
     const times = OwnerLib.buildPlanTimes(date, startT, endT);
     if (!times || !times.endsAt) return toast('Enter a date, a start and an end time (the end can\'t equal the start)', 'warning');
     if (!(Number.isInteger(courts) && courts >= 1 && courts <= 20)) return toast('Courts must be 1–20', 'warning');
@@ -992,6 +1039,11 @@ const Owner = (() => {
       assigned_qm: $('pd-qm').value || null,
       notes,
     };
+    // Before 007 these columns don't exist: send them only when the database has them or they're set
+    const plan007 = editingPlanId ? plans.find(p => p.id === editingPlanId) : null;
+    const has007 = rsvpsKnown || plans.some(p => 'max_players' in p);
+    if (has007 || maxPlayers != null || (plan007 && plan007.max_players != null)) base.max_players = maxPlayers;
+    if (has007 || membersFirst || plan007?.members_first) base.members_first = membersFirst;
 
     if (new Date(times.startsAt).getTime() < Date.now() - 3600e3) {
       const ok = await Dialog.confirm({
@@ -1017,7 +1069,12 @@ const Owner = (() => {
       ({ error } = await sb.from('session_plans').insert(rows));
       if (!error) toast(rows.length > 1 ? `${rows.length} weekly sessions planned` : `${title} planned`, 'success');
     }
-    if (error) return toast(`Could not save the plan: ${errText(error, SQL_006)}`, 'error');
+    if (error) {
+      const needs007 = /max_players|members_first/.test(`${error.message || ''} ${error.details || ''}`);
+      return toast(needs007
+        ? 'Player limits need the database update — run supabase/007_player_accounts_and_rsvp.sql, or clear the limit and “Members get first spots”'
+        : `Could not save the plan: ${errText(error, SQL_006)}`, 'error');
+    }
     if (editingPlanId) toast('Plan updated', 'success');
     closePlanDialog();
     await loadPlans();
@@ -1072,6 +1129,74 @@ const Owner = (() => {
     if (error) return toast(`Could not delete: ${errText(error, SQL_006)}`, 'error');
     toast('Plan deleted', 'info');
     await loadPlans();
+  }
+
+  // ── Who's going (RSVP list of a plan) ───────────────
+  async function openRsvps(planId) {
+    const p = plans.find(x => x.id === planId);
+    if (!p) return;
+    rsvpPlanId = planId;
+    rsvpList = [];
+    $('rsvp-title').textContent = `Who's going — ${p.title}`;
+    $('rsvp-body').innerHTML = '<tr><td colspan="5">Loading…</td></tr>';
+    renderRsvpMeta();
+    $('rsvp-dialog').classList.add('open');
+    await loadRsvpList();
+  }
+
+  function renderRsvpMeta() {
+    const p = plans.find(x => x.id === rsvpPlanId);
+    if (!p) return;
+    $('rsvp-meta').textContent = `${clubName(p.club_id)} · ${fmtDate(p.starts_at)} ${fmtTime(p.starts_at)} · ${rsvpSummary(p)}`
+      + (p.max_players ? '' : ' · no player limit')
+      + (p.members_first ? ' · members get first spots' : '');
+  }
+
+  async function loadRsvpList() {
+    const planId = rsvpPlanId;
+    const { data, error } = await sb.rpc('plan_rsvp_list', { p_plan_id: planId });
+    if (planId !== rsvpPlanId) return; // closed or switched meanwhile
+    if (error) {
+      $('rsvp-body').innerHTML = `<tr><td colspan="5">Could not load the list: ${esc(errText(error, SQL_007))}</td></tr>`;
+      return;
+    }
+    rsvpList = data || [];
+    rsvpCountByPlan.set(planId, rsvpList.length); // keep the schedule's count in step
+    renderRsvpMeta();
+    renderPlans();
+    $('rsvp-body').innerHTML = rsvpList.map(r => `
+      <tr>
+        <td class="num">${esc(r.list_position)}</td>
+        <td>${r.is_member ? '<span title="Member">⭐</span> ' : ''}${esc(r.name)}</td>
+        <td><span class="badge owner-st-${r.status === 'going' ? 'active' : 'expiring'}">${esc(r.status === 'going' ? 'going' : 'waitlist')}</span></td>
+        <td class="owner-sub">${r.rsvp_at ? `${esc(fmtDate(r.rsvp_at))} ${esc(fmtTime(r.rsvp_at))}` : ''}</td>
+        <td><button class="icon-btn" data-action="remove-rsvp" data-id="${esc(r.player_id)}" title="Remove from the list">×</button></td>
+      </tr>`).join('')
+      || '<tr><td colspan="5">Nobody has signed up yet.</td></tr>';
+  }
+
+  function closeRsvps() {
+    rsvpPlanId = null;
+    rsvpList = [];
+    $('rsvp-dialog').classList.remove('open');
+  }
+
+  async function removeRsvp(playerId) {
+    const planId = rsvpPlanId;
+    const r = rsvpList.find(x => x.player_id === playerId);
+    const p = plans.find(x => x.id === planId);
+    if (!r || !p) return;
+    const ok = await Dialog.confirm({
+      title: `Remove ${r.name}?`,
+      message: `They are taken off the list for "${p.title}" (${fmtDate(p.starts_at)}).`,
+      note: r.status === 'going' && p.max_players ? 'The first person on the waitlist gets their spot.' : undefined,
+      confirmText: 'Remove', danger: true,
+    });
+    if (!ok) return;
+    const { error } = await sb.from('session_rsvps').delete().eq('plan_id', planId).eq('player_id', playerId);
+    if (error) return toast(`Could not remove: ${errText(error, SQL_007)}`, 'error');
+    toast(`${r.name} removed`, 'info');
+    if (rsvpPlanId === planId) await loadRsvpList();
   }
 
   // ── Court rent tab ──────────────────────────────────
@@ -1184,6 +1309,9 @@ const Owner = (() => {
     'edit-plan': el => editPlan(el.dataset.id),
     'copy-plan': el => editPlan(el.dataset.id, { copy: true }),
     'close-plan': () => closePlanDialog(),
+    'show-rsvps': el => openRsvps(el.dataset.id),
+    'close-rsvps': () => closeRsvps(),
+    'remove-rsvp': el => removeRsvp(el.dataset.id),
     'cancel-plan': el => setPlanCancelled(el.dataset.id, true),
     'restore-plan': el => setPlanCancelled(el.dataset.id, false),
     'delete-plan': el => deletePlan(el.dataset.id),
@@ -1240,6 +1368,7 @@ const Owner = (() => {
     $('plan-filter-club').addEventListener('change', loadPlans);
     $('plan-form').addEventListener('submit', savePlan);
     $('plan-dialog').addEventListener('click', e => { if (e.target.id === 'plan-dialog') closePlanDialog(); });
+    $('rsvp-dialog').addEventListener('click', e => { if (e.target.id === 'rsvp-dialog') closeRsvps(); });
     $('pd-kind').addEventListener('change', applyKindPresets);
     $('pd-club').addEventListener('change', () => { renderQmOptions($('pd-club').value, $('pd-qm').value); updatePlanPreview(); });
     for (const id of ['pd-date', 'pd-start', 'pd-end', 'pd-courts', 'pd-repeat']) {
@@ -1262,6 +1391,7 @@ const Owner = (() => {
       if (e.key !== 'Escape' || e.defaultPrevented || document.querySelector('.app-dialog-overlay')) return;
       if (editingSession) closeSessionEdit();
       if (planDialogOpen) closePlanDialog();
+      if (rsvpPlanId) closeRsvps();
     });
   }
 

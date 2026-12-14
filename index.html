@@ -580,6 +580,14 @@
       </form>
 
       <div class="report-section">
+        <h4>📱 Player app</h4>
+        <div class="flex-gap" style="align-items:center">
+          <span class="session-dialog-note" id="pd-login" style="margin:0"></span>
+          <button type="button" class="btn btn-outline btn-sm" id="pd-reset" style="display:none" onclick="App.resetPlayerPassword()">Reset password</button>
+        </div>
+      </div>
+
+      <div class="report-section">
         <h4>⭐ Membership</h4>
         <p class="session-dialog-note" id="pd-membership"></p>
         <div class="form-row">
@@ -607,6 +615,18 @@
         <div class="dialog-actions">
           <button type="button" class="btn btn-success btn-sm" id="pd-m-add" onclick="App.addMembershipFromDialog()">Add membership</button>
         </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- ═══ RSVPs of the planned session ═══ -->
+  <div id="rsvp-dialog" class="dialog-overlay" onclick="event.target===this && App.closeRsvpDialog()">
+    <div class="dialog">
+      <h3>📋 Signed up in the app</h3>
+      <div id="rsvp-list"></div>
+      <p class="session-dialog-note">Tap “+ Queue” as people arrive. Members-first and the player limit were set by the owner.</p>
+      <div class="dialog-actions">
+        <button type="button" class="btn btn-outline btn-sm" onclick="App.closeRsvpDialog()">Close</button>
       </div>
     </div>
   </div>

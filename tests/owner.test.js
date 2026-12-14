@@ -182,3 +182,11 @@ test('session kind presets', () => {
   assert.deepEqual(plain(OwnerLib.kindPresets('other')), {});
   assert.equal(OwnerLib.kindLabel('clinic'), 'Clinic');
 });
+
+test('RSVP counts: going up to the limit, the rest on the waitlist', () => {
+  assert.deepEqual(plain(OwnerLib.rsvpCounts(12, 24)), { going: 12, waitlist: 0 });
+  assert.deepEqual(plain(OwnerLib.rsvpCounts(27, 24)), { going: 24, waitlist: 3 });
+  assert.deepEqual(plain(OwnerLib.rsvpCounts(24, 24)), { going: 24, waitlist: 0 });
+  assert.deepEqual(plain(OwnerLib.rsvpCounts(12, null)), { going: 12, waitlist: 0 });
+  assert.deepEqual(plain(OwnerLib.rsvpCounts(0, 10)), { going: 0, waitlist: 0 });
+});

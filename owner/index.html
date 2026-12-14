@@ -102,7 +102,7 @@
       <h4 class="owner-h4">Upcoming</h4>
       <div class="table-wrap mb-16"><table>
         <thead><tr>
-          <th>When</th><th>Club</th><th>Session</th><th class="num">Courts</th><th class="num">Entrance</th>
+          <th>When</th><th>Club</th><th>Session</th><th>Players</th><th class="num">Courts</th><th class="num">Entrance</th>
           <th class="num">Shuttle</th><th>Queue master</th><th>Status</th><th></th>
         </tr></thead>
         <tbody id="plans-upcoming-body"></tbody>
@@ -110,7 +110,7 @@
       <h4 class="owner-h4">Past 30 days</h4>
       <div class="table-wrap"><table>
         <thead><tr>
-          <th>When</th><th>Club</th><th>Session</th><th class="num">Courts</th><th class="num">Entrance</th>
+          <th>When</th><th>Club</th><th>Session</th><th>Players</th><th class="num">Courts</th><th class="num">Entrance</th>
           <th class="num">Shuttle</th><th>Queue master</th><th>Status</th><th></th>
         </tr></thead>
         <tbody id="plans-past-body"></tbody>
@@ -298,6 +298,7 @@
         <div class="form-row owner-checks">
           <label><input type="checkbox" id="pd-members-only"> Members only</label>
           <label><input type="checkbox" id="pd-auto-match" checked> Automatic matching</label>
+          <label><input type="checkbox" id="pd-members-first"> Members get first spots</label>
         </div>
         <div class="form-row">
           <div class="form-group">
@@ -315,6 +316,10 @@
           <div class="form-group">
             <label for="pd-courts">Courts</label>
             <input type="number" id="pd-courts" min="1" max="20" step="1" required>
+          </div>
+          <div class="form-group">
+            <label for="pd-max-players">Player limit</label>
+            <input type="number" id="pd-max-players" min="2" max="200" step="1" placeholder="no limit">
           </div>
         </div>
         <div class="form-row">
@@ -351,6 +356,21 @@
           <button type="submit" class="btn btn-primary btn-sm" id="pd-save">Save</button>
         </div>
       </form>
+    </div>
+  </div>
+
+  <!-- ═══ Who's going (RSVPs of a plan) ═══ -->
+  <div id="rsvp-dialog" class="dialog-overlay">
+    <div class="dialog owner-dialog-wide">
+      <h3 id="rsvp-title">Who's going</h3>
+      <p class="owner-note" id="rsvp-meta"></p>
+      <div class="table-wrap"><table>
+        <thead><tr><th class="num">#</th><th>Player</th><th>Status</th><th>Signed up</th><th></th></tr></thead>
+        <tbody id="rsvp-body"></tbody>
+      </table></div>
+      <div class="dialog-actions">
+        <button type="button" class="btn btn-outline btn-sm" data-action="close-rsvps">Close</button>
+      </div>
     </div>
   </div>
 
