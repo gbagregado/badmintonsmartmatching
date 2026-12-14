@@ -509,7 +509,7 @@ const App = (() => {
 
     // ── FairnessEngine supplemental checks (rest, exclusions, frequency) ──
     try {
-      const exclusions = {}; // loaded async — shown in the match requests panel instead
+      const exclusions = db.exclusions || {}; // refreshed from the cloud on every sync
       const recentForFairness = db.matches.slice(0, 20).map(m => ({
         team_a: m.teamA, team_b: m.teamB, is_active: false, ended_at: m.endedAt ? new Date(m.endedAt).toISOString() : null,
       }));
@@ -646,6 +646,8 @@ const App = (() => {
       return `<tr>
         <td>${i + 1}</td>
         <td><strong>${esc(p.name)}</strong></td>
+        <td><button class="gender-toggle ${p.gender ? `gender-${p.gender}` : ''}" data-action="cycle-gender" data-id="${esc(p.id)}"
+              title="Doubles side: ${esc(playsAsLabel(p.gender))} — click to change">${genderMark(p)}</button></td>
         <td>${p.rating}</td>
         <td><span class="level-badge level-${p.skillLevel.replace('+','p')}">${esc(p.skillLevel)}</span></td>
         <td>${p.matchesPlayed}</td>
@@ -680,7 +682,7 @@ const App = (() => {
       return `
         <div class="queue-item" data-id="${esc(qEntry.id)}">
           <span class="queue-pos">${i + 1}</span>
-          <span class="queue-name">${esc(p.name)}</span>
+          <span class="queue-name">${esc(p.name)}${p.gender ? ` <span class="gender-mark gender-${p.gender}">${genderMark(p)}</span>` : ''}</span>
           <span class="level-badge level-${p.skillLevel.replace('+','p')}">${esc(p.skillLevel)}</span>
           <span class="queue-rating">⭐ ${p.rating}</span>
           <span class="queue-wait" title="Wait time">⏱ ${waitStr}</span>
@@ -699,24 +701,28 @@ const App = (() => {
       const proposals = Matchmaker.findMatches();
       if (proposals.length > 0) {
         preview.innerHTML = '<h4>Next Matches Preview</h4>' + proposals.map(p => {
-          const teamANames = p.teamA.map(id => {
+          const names = ids => ids.map(id => {
             const pl = db.players.find(x => x.id === id);
             return pl ? `${pl.name} (${pl.skillLevel})` : '?';
           }).join(' & ');
-          const teamBNames = p.teamB.map(id => {
-            const pl = db.players.find(x => x.id === id);
-            return pl ? `${pl.name} (${pl.skillLevel})` : '?';
-          }).join(' & ');
+          const teamANames = names(p.teamA);
+          const teamBNames = names(p.teamB);
           const court = db.courts.find(c => c.id === p.courtId);
           return `<div class="preview-match">
             <span class="preview-court">${esc(court?.name || '?')}</span>
+            ${p.label ? `<span class="lineup-label">${esc(p.label)}</span>` : ''}
             <span>${esc(teamANames)}</span>
             <span class="preview-vs">vs</span>
             <span>${esc(teamBNames)}</span>
           </div>`;
         }).join('');
       } else {
-        preview.innerHTML = '<div class="empty-state">Not enough players or courts for a match.</div>';
+        const needed = db.settings.gameMode === 'doubles' ? 4 : 2;
+        const idle = db.queue.filter(q => !db.activeMatches.some(m => [...m.teamA, ...m.teamB].includes(q.id))).length;
+        const freeCourt = db.courts.some(c => c.status === 'available');
+        preview.innerHTML = freeCourt && idle >= needed
+          ? '<div class="empty-state">No line-up fits the doubles format or the players\' "prefer not to play with" choices — pick players manually, or change Doubles format in Settings.</div>'
+          : '<div class="empty-state">Not enough players or courts for a match.</div>';
       }
     }
   }
@@ -957,6 +963,7 @@ const App = (() => {
     const s = db.settings;
     document.getElementById('set-courts').value = s.courtCount;
     document.getElementById('set-mode').value = s.gameMode;
+    document.getElementById('set-doubles-format').value = s.doublesFormat || 'prefer-mixed';
     renderCurrencyOptions(s.currency);
     document.getElementById('set-shuttle-cost').value = s.shuttleCost;
     document.getElementById('set-challenge').value = s.challengeFactor;
@@ -968,11 +975,31 @@ const App = (() => {
   function addPlayer() {
     const nameInput = document.getElementById('player-name');
     const levelInput = document.getElementById('player-level');
+    const genderInput = document.getElementById('player-gender');
     const name = nameInput.value.trim();
     if (!name) return toast('Enter a player name', 'warning');
-    DB.addPlayer(name, levelInput.value);
+    DB.addPlayer(name, levelInput.value, genderInput?.value || null);
     nameInput.value = '';
     toast(`${name} added!`, 'success');
+    render();
+  }
+
+  /** Sign-up answer for the QM: never says whether "any" was "either" or "prefer not to say". */
+  function playsAsLabel(g) {
+    return g === 'M' ? "♂ men's side" : g === 'F' ? "♀ women's side" : 'any side';
+  }
+
+  /** ♂ / ♀ / – */
+  function genderMark(p) {
+    return p?.gender === 'M' ? '♂' : p?.gender === 'F' ? '♀' : '–';
+  }
+
+  /** Players tab: not set → man → woman → not set */
+  function cycleGender(id) {
+    const p = DB.get().players.find(x => x.id === id);
+    if (!p) return;
+    const next = p.gender === 'M' ? 'F' : p.gender === 'F' ? null : 'M';
+    DB.updatePlayer(id, { gender: next });
     render();
   }
 
@@ -1277,7 +1304,7 @@ const App = (() => {
             <div class="join-req-name">${esc(req.display_name)}</div>
             <div class="join-req-meta">
               Level: <strong>${esc(req.skill_level)}</strong>
-              ${req.gender ? ` · ${esc(req.gender)}` : ''}
+              · Plays: <strong>${esc(playsAsLabel(DB.normalizeGender(req.plays_as || req.gender)))}</strong>
               ${req.contact ? ` · ${esc(req.contact)}` : ''}
               · ${time}
             </div>
@@ -1337,7 +1364,7 @@ const App = (() => {
 
     const db        = DB.get();
     _matchRequests = new Map(requests.map(r => [String(r.id), r]));
-    const exclusions = await Cloud.getExclusionsMap([...new Set(requests.flatMap(r => [...(r.team_a || []), ...(r.team_b || [])]))]);
+    const exclusions = (await Cloud.getExclusionsMap([...new Set(requests.flatMap(r => [...(r.team_a || []), ...(r.team_b || [])]))])) || {};
     const recent     = await Cloud.getMatchHistory(20);
 
     list.innerHTML = requests.map(req => {
@@ -1404,6 +1431,8 @@ const App = (() => {
     if (!req) return toast('Request not found — refresh and try again', 'warning');
     const displayName = String(req.display_name || '').trim();
     const skillLevel = DB.LEVELS.includes(req.skill_level) ? req.skill_level : 'C';
+    // Doubles side: M / F, or null = either / not said (fits any slot)
+    const gender = DB.normalizeGender(req.plays_as || req.gender);
     if (!displayName) return toast('Request has no name', 'warning');
     const selectEl = document.getElementById(`link-player-${requestId}`);
     let playerId = selectEl?.value;
@@ -1411,7 +1440,7 @@ const App = (() => {
     if (!playerId) {
       if (!Cloud.isConnected()) {
         // Offline: create locally only
-        playerId = DB.addPlayer(displayName, skillLevel).id;
+        playerId = DB.addPlayer(displayName, skillLevel, gender).id;
       } else {
         // Online: create in Supabase ONLY — real-time sync brings it to localStorage
         // Do NOT call DB.addPlayer here — that's what caused duplicates
@@ -1421,6 +1450,7 @@ const App = (() => {
           rating: DB.LEVEL_RATINGS[skillLevel] ?? 1200,
           initialRating: DB.LEVEL_RATINGS[skillLevel] ?? 1200,
           skillLevel,
+          gender,
           matchesPlayed: 0, wins: 0, losses: 0,
           totalPointsScored: 0, totalPointsLost: 0,
           streak: 0, lastMatchAt: null,
@@ -1432,6 +1462,10 @@ const App = (() => {
         toast(`${displayName} added as new player`, 'success');
       }
     }
+
+    // Linking to an existing player: take their answer if the QM hasn't set one
+    const existing = DB.get().players.find(p => p.id === playerId);
+    if (existing && !existing.gender && gender) DB.updatePlayer(playerId, { gender });
 
     const ok = await Cloud.approveJoinRequest(requestId, playerId);
     if (ok) {
@@ -1454,6 +1488,7 @@ const App = (() => {
   function saveSettings() {
     const courtCount = parseInt(document.getElementById('set-courts').value, 10);
     const gameMode = document.getElementById('set-mode').value;
+    const doublesFormat = document.getElementById('set-doubles-format').value;
     const challengeFactor = parseFloat(document.getElementById('set-challenge').value);
     const shuttleCost = parseFloat(document.getElementById('set-shuttle-cost').value) || 0;
     const maxPointsPerSet = parseInt(document.getElementById('set-max-points').value, 10);
@@ -1471,7 +1506,7 @@ const App = (() => {
         return toast(`Can't reduce courts: ${result.reason}`, 'warning');
       }
     }
-    DB.updateSettings({ gameMode, challengeFactor, shuttleCost, maxPointsPerSet, currency });
+    DB.updateSettings({ gameMode, doublesFormat, challengeFactor, shuttleCost, maxPointsPerSet, currency });
     toast('Settings saved', 'success');
     render();
   }
@@ -2087,6 +2122,7 @@ const App = (() => {
     'enqueue':          d => enqueuePlayer(d.id),
     'dequeue':          d => dequeuePlayer(d.id),
     'remove-player':    d => confirmRemovePlayer(d.id),
+    'cycle-gender':     d => cycleGender(d.id),
     'move-up':          d => moveInQueue(d.id, -1),
     'move-down':        d => moveInQueue(d.id, 1),
     'settle':           d => settlePlayer(d.id),

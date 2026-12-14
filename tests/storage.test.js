@@ -200,3 +200,14 @@ test('no session: matches are untagged and no entrance is charged', () => {
   assert.equal(m.sessionId, null);
   assert.equal(DB.get().payments.length, 0);
 });
+
+test('doubles side: only M / F are kept, everything else fits any slot', () => {
+  const DB = load(['js/storage.js'])('DB');
+  assert.equal(DB.normalizeGender('Male'), 'M');
+  assert.equal(DB.normalizeGender('f'), 'F');
+  for (const v of ['', null, 'either', 'undisclosed', 'Non-binary', 'Prefer not to say']) {
+    assert.equal(DB.normalizeGender(v), null, String(v));
+  }
+  assert.equal(DB.addPlayer('Kim', 'C', 'F').gender, 'F');
+  assert.equal(DB.addPlayer('Sam', 'C').gender, null);
+});

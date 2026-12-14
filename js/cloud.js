@@ -204,6 +204,7 @@ const Cloud = (() => {
     if ('name' in changes) row.name = changes.name;
     if ('rating' in changes) row.rating = changes.rating;
     if ('skillLevel' in changes) row.skill_level = changes.skillLevel;
+    if ('gender' in changes) row.gender = changes.gender || null;
     if ('matchesPlayed' in changes) row.matches_played = changes.matchesPlayed;
     if ('wins' in changes) row.wins = changes.wins;
     if ('losses' in changes) row.losses = changes.losses;
@@ -495,6 +496,7 @@ const Cloud = (() => {
     ]);
     // Any failed read → don't overwrite local data with a partial snapshot
     if (!players || !courts || !queue || !activeMatches || !matchHistory) return null;
+    const exclusions = await getExclusionsMap(players.map(p => p.id));
     return {
       settings: settings || {},
       players,
@@ -507,6 +509,7 @@ const Cloud = (() => {
       schedules: sessionState?.schedules,
       session: sessionState ? sessionState.session : undefined,
       attendance: sessionState?.attendance,
+      exclusions, // null = couldn't read them → keep local
     };
   }
 
@@ -629,6 +632,7 @@ const Cloud = (() => {
     return {
       id: row.id,
       name: row.name,
+      gender: row.gender === 'M' || row.gender === 'F' ? row.gender : null,
       rating: row.rating,
       initialRating: row.initial_rating,
       skillLevel: row.skill_level,
@@ -659,6 +663,8 @@ const Cloud = (() => {
       streak: p.streak,
       last_match_at: p.lastMatchAt ? new Date(p.lastMatchAt).toISOString() : null,
       created_at: new Date(p.createdAt || Date.now()).toISOString(),
+      // Only sent once set, so clubs that haven't run 005_matching.sql keep syncing
+      ...(p.gender ? { gender: p.gender } : {}),
     };
   }
 
@@ -866,7 +872,18 @@ const Cloud = (() => {
       .eq('status', status)
       .eq('type', type)
       .order('created_at', { ascending: true });
-    return data || [];
+    const rows = data || [];
+    if (type !== 'registration' || !rows.length) return rows;
+    // Contact numbers live in a table only this club's QMs can read (005_matching.sql)
+    const { data: priv, error } = await scoped(supabase.from('join_request_private')
+      .select('request_id, contact'))
+      .in('request_id', rows.map(r => r.id));
+    if (error) {
+      if (!isMissingTable(error)) console.error('[Cloud] join_request_private:', error);
+      return rows; // older database: contact is still on the request
+    }
+    const contact = new Map(priv.map(r => [r.request_id, r.contact]));
+    return rows.map(r => ({ ...r, contact: contact.get(r.id) ?? r.contact ?? null }));
   }
 
   async function approveJoinRequest(requestId, playerId) {
@@ -929,16 +946,23 @@ const Cloud = (() => {
   }
 
   /** Exclusion lists of the given players (player ids are unique to one club). */
+  /** "Prefer not to play with" lists of these players: { playerId: [excludedId] }, or null on error. */
   async function getExclusionsMap(playerIds) {
     if (!isConnected() || !playerIds?.length) return {};
-    const { data } = await supabase.from('player_exclusions')
-      .select('player_id, excluded_player_id')
-      .in('player_id', playerIds);
-    if (!data) return {};
     const map = {};
-    for (const row of data) {
-      if (!map[row.player_id]) map[row.player_id] = [];
-      map[row.player_id].push(row.excluded_player_id);
+    // Chunked: the ids go in the URL
+    for (let i = 0; i < playerIds.length; i += 100) {
+      const { data, error } = await supabase.from('player_exclusions')
+        .select('player_id, excluded_player_id')
+        .in('player_id', playerIds.slice(i, i + 100));
+      if (error) {
+        if (!isMissingTable(error)) console.error('[Cloud] exclusions:', error);
+        return null;
+      }
+      for (const row of data) {
+        if (!map[row.player_id]) map[row.player_id] = [];
+        map[row.player_id].push(row.excluded_player_id);
+      }
     }
     return map;
   }

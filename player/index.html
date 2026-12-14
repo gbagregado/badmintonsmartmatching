@@ -55,26 +55,22 @@
       </div>
 
       <div class="form-group">
-        <label for="setup-contact">Contact Number (optional)</label>
+        <label for="setup-contact">Contact Number (optional — only your queue master sees it)</label>
         <input type="tel" id="setup-contact" placeholder="+63 912 345 6789" autocomplete="tel">
       </div>
 
       <div class="form-group">
-        <label for="setup-gender">Gender</label>
-        <select id="setup-gender">
-          <option value="">Prefer not to say</option>
-          <option value="Male">Male</option>
-          <option value="Female">Female</option>
-          <option value="Non-binary">Non-binary</option>
-          <option value="Genderqueer">Genderqueer</option>
-          <option value="Agender">Agender</option>
-          <option value="Transgender">Transgender</option>
-          <option value="Other">Other (specify)</option>
+        <label for="setup-plays-as">In doubles, I play on the… (optional)</label>
+        <select id="setup-plays-as">
+          <option value="">Skip this question</option>
+          <option value="M">Men's side</option>
+          <option value="F">Women's side</option>
+          <option value="either">Either — put me anywhere</option>
+          <option value="undisclosed">Prefer not to say</option>
         </select>
-      </div>
-      <div id="gender-other-wrap" class="form-group" style="display:none">
-        <label for="setup-gender-other">Specify gender</label>
-        <input type="text" id="setup-gender-other" placeholder="Your gender">
+        <div class="weight-hint">
+          🏸 Only used to set up mixed, men's and women's doubles. "Either", "Prefer not to say" and skipping are saved the same way, so nobody can tell which you picked. You can change it any time in your profile.
+        </div>
       </div>
 
       <div class="form-group">
@@ -105,7 +101,7 @@
           <input type="number" id="setup-weight" placeholder="Weight in kg (e.g. 65)" min="30" max="200" step="0.5">
         </div>
         <div class="weight-hint">
-          💡 Weight is optional. If you skip it, we'll estimate calories using an average — slightly less accurate but still useful.
+          💡 Weight is optional and never leaves your phone. If you skip it, we'll estimate calories using an average — slightly less accurate but still useful.
         </div>
       </div>
 

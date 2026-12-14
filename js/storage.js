@@ -22,6 +22,12 @@ const DB = (() => {
     settings: {
       courtCount: 4,
       gameMode: 'doubles', // 'singles' or 'doubles'
+      // Doubles line-ups by gender (players with no gender set fit anywhere):
+      //   'prefer-mixed' — mixed (MF v MF) when possible, else MM v MM / FF v FF; never uneven
+      //   'mixed'        — mixed only
+      //   'same'         — men's or women's doubles only
+      //   'any'          — ignore gender
+      doublesFormat: 'prefer-mixed',
       defaultRating: 1200,
       challengeFactor: 0.15, // 0 = strict team balance, higher = balance matters less vs. wait time & variety
       maxPointsPerSet: 21,   // used to sanity-check entered scores
@@ -37,6 +43,7 @@ const DB = (() => {
                      //   category: 'shuttle'|'entrance'|'payment'|'other', createdAt, note }
     matchAnalyses: [], // local-only log of match analyses
     schedules: [],   // { id, name, dayOfWeek, startTime, endTime, courtCount, entranceFee, shuttleCost, active }
+    exclusions: {},  // { playerId: [playerId, ...] } "prefer not to play with" (read from the cloud)
     session: null,   // the open session: { id, scheduleId, name, courtCount, entranceFee, shuttleCost, startedAt }
     attendance: [],  // player ids who joined the open session (entrance charged once each)
   };
@@ -114,6 +121,7 @@ const DB = (() => {
       schedules: remote.schedules ?? local.schedules,
       session: remote.session !== undefined ? remote.session : local.session,
       attendance: remote.attendance ?? local.attendance,
+      exclusions: remote.exclusions ?? local.exclusions ?? {},
     };
     save(merged);
     return true;
@@ -140,11 +148,20 @@ const DB = (() => {
     'E+': 800,  'E': 700,  'F+': 600,  'F': 500, 'G': 400,
   };
 
-  function newPlayer(name, skillLevel, defaultRating = 1200) {
+  /** 'M' | 'F' | null from anything a player or QM might enter ("Male", "f", ...). */
+  function normalizeGender(g) {
+    const v = String(g || '').trim().toLowerCase();
+    if (v === 'm' || v === 'male' || v === 'man') return 'M';
+    if (v === 'f' || v === 'female' || v === 'woman') return 'F';
+    return null;
+  }
+
+  function newPlayer(name, skillLevel, defaultRating = 1200, gender = null) {
     const rating = LEVEL_RATINGS[skillLevel] ?? defaultRating;
     return {
       id: crypto.randomUUID(),
       name: name.trim(),
+      gender: normalizeGender(gender),
       rating,
       initialRating: rating,
       skillLevel,
@@ -160,10 +177,10 @@ const DB = (() => {
   }
 
   /** @returns the new player object */
-  function addPlayer(name, skillLevel) {
+  function addPlayer(name, skillLevel, gender = null) {
     let player;
     update(db => {
-      player = newPlayer(name, skillLevel, db.settings.defaultRating);
+      player = newPlayer(name, skillLevel, db.settings.defaultRating, gender);
       db.players.push(player);
     });
     cloud(() => Cloud.addPlayer(player));
@@ -205,9 +222,13 @@ const DB = (() => {
     return d.getTime();
   }
 
-  /** Finished matches today that include the player (derived from history, so it never resets mid-session). */
+  /**
+   * Finished matches that include the player, counted from the start of the
+   * open session (or of today when no session is open). Derived from history,
+   * so it never resets mid-session — not even past midnight.
+   */
   function gamesToday(db, playerId) {
-    const since = startOfToday();
+    const since = db.session?.startedAt || startOfToday();
     let n = 0;
     for (const m of db.matches) {
       if ((m.endedAt || 0) < since) continue;
@@ -648,6 +669,6 @@ const DB = (() => {
     chargeMatch, recordPayment, getPlayerBalance, clearPlayerBalance,
     saveSchedule, archiveSchedule, startSession, endSession,
     saveMatchAnalysis,
-    LEVELS, LEVEL_RATINGS,
+    LEVELS, LEVEL_RATINGS, normalizeGender, newPlayer,
   };
 })();

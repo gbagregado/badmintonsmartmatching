@@ -2,51 +2,136 @@
  * Matchmaker Engine
  * Creates balanced matches allowing level mixing without ruining games.
  *
- * Algorithm:
- *  1. Prioritize players by a fairness score: wait time + games played today
- *  2. For doubles: pair a high-level with a low-level vs similar combo (balanced teams)
- *  3. Limit max level gap within a match (configurable) so games stay enjoyable
- *  4. Score pairings by: team balance (40% × (1 − challengeFactor)), wait fairness (35%),
- *     variety (15%), streak (10%)
+ * For each free court:
+ *  1. Candidates: the first 12 queued players (doubles) — queue order is the
+ *     main fairness rule.
+ *  2. Hard rules — a line-up is skipped if:
+ *     • two players in it asked not to play with each other ("prefer not to play with")
+ *     • it breaks the doubles format (settings.doublesFormat, by gender):
+ *         prefer-mixed  MF v MF when possible, else MM v MM / FF v FF; never uneven (MM v MF, MM v FF)
+ *         mixed         MF v MF only
+ *         same          MM v MM / FF v FF only
+ *         any           gender ignored
+ *       Players with no gender set fit any slot. Singles ignores gender unless
+ *       the format is 'same'.
+ *     • its rating spread is over the level limit (600 ≈ 4 levels). The limit
+ *       widens the longer someone in the group has waited (+100 per 5 min past
+ *       15 min), and anyone at the front who has waited 20+ min must be in the
+ *       next game that fits them — so a player whose level nobody else in the
+ *       queue matches still gets a game.
+ *  3. Score what's left (lower = better): team balance (relaxed by the
+ *     challenge factor), wait time and games played this session, variety
+ *     (repeat partners, repeat opponents, the same four again), win streaks,
+ *     and, under prefer-mixed, a small penalty for a non-mixed game.
+ *  If nothing in the first 12 fits, it looks further down the queue and drops
+ *  the level limit, but never the format or "prefer not to play with" rules —
+ *  then the court waits for the queue master.
  */
 const Matchmaker = (() => {
 
-  // Max level gap allowed in a single match (in levels, 1 level = ~150 rating)
-  const MAX_RATING_GAP = 600; // ~4 level tiers
+  // Max rating spread in a single match (1 level ≈ 150 rating)
+  const MAX_RATING_GAP = 600;
+  // Level limit widens by GAP_STEP for every GAP_EVERY_MIN minutes waited past GAP_AFTER_MIN
+  const GAP_AFTER_MIN = 15;
+  const GAP_EVERY_MIN = 5;
+  const GAP_STEP = 100;
+  // Whoever has waited this long (the longest waiter at the front) goes in the next game that fits them
+  const PRIORITY_AFTER_MIN = 20;
+
+  const RECENT_MATCHES = 20;          // look-back for variety
+  const PARTNER_REPEAT_PENALTY = 150; // per earlier game together on the same team
+  const OPPONENT_REPEAT_PENALTY = 40; // per earlier game against each other
+  const SAME_GROUP_PENALTY = 100;     // 3+ of these players played together recently
+  const NON_MIXED_PENALTY = 40;       // prefer-mixed: an all-men / all-women game ranks lower
+
+  const FORMATS = ['prefer-mixed', 'mixed', 'same', 'any'];
+
+  /** Allowed rating spread for a group whose longest waiter has waited `waitMins`. */
+  function allowedGap(waitMins) {
+    const over = Math.max(0, (Number(waitMins) || 0) - GAP_AFTER_MIN);
+    return MAX_RATING_GAP + Math.floor(over / GAP_EVERY_MIN) * GAP_STEP;
+  }
+
+  // ── Gender ──────────────────────────────────────────
+  const genderOf = p => (p?.gender === 'M' || p?.gender === 'F' ? p.gender : null);
+
+  /** A team can be one man + one woman (unknowns fill in). */
+  const canBeMixedTeam = team => {
+    const [a, b] = team.map(genderOf);
+    return !(a && a === b);
+  };
+  /** All players can be the same gender (unknowns fill in). */
+  const canBeSameGender = players => new Set(players.map(genderOf).filter(Boolean)).size <= 1;
 
   /**
-   * Generate all possible team combinations from a pool of player objects.
-   * @param {Array} players – player objects (must have .id, .rating)
-   * @param {string} mode – 'singles' | 'doubles'
-   * @returns {Array<{teamA: string[], teamB: string[]}>}
+   * Does this line-up fit the format?
+   * @param {object[]} teamA players
+   * @param {object[]} teamB players
+   * @returns {{ok: boolean, mixed: boolean}} mixed = it can be a mixed game
    */
-  function generatePairings(players, mode, ignoreGap = false) {
+  function formatFit(teamA, teamB, format = 'prefer-mixed') {
+    const all = [...teamA, ...teamB];
+    if (teamA.length === 1) { // singles
+      return { ok: format !== 'same' || canBeSameGender(all), mixed: false };
+    }
+    const mixed = canBeMixedTeam(teamA) && canBeMixedTeam(teamB);
+    const same = canBeSameGender(all);
+    const ok = format === 'any' ? true
+      : format === 'mixed' ? mixed
+      : format === 'same' ? same
+      : mixed || same;
+    return { ok, mixed };
+  }
+
+  /** "Mixed" / "Men's" / "Women's" for a doubles line-up, or '' if genders aren't all known. */
+  function lineupLabel(teamA, teamB) {
+    if (teamA.length !== 2) return '';
+    const g = [...teamA, ...teamB].map(genderOf);
+    if (g.some(x => !x)) return '';
+    if (g.every(x => x === 'M')) return "Men's";
+    if (g.every(x => x === 'F')) return "Women's";
+    if (canBeMixedTeam(teamA) && canBeMixedTeam(teamB)) return 'Mixed';
+    return '';
+  }
+
+  /** Two players in the group asked not to play with each other (either way round). */
+  function hasExclusion(ids, exclusions) {
+    if (!exclusions) return false;
+    for (let i = 0; i < ids.length; i++) {
+      for (let j = i + 1; j < ids.length; j++) {
+        if ((exclusions[ids[i]] || []).includes(ids[j]) || (exclusions[ids[j]] || []).includes(ids[i])) return true;
+      }
+    }
+    return false;
+  }
+
+  /**
+   * All allowed line-ups from a pool of players.
+   * @param {Array} players – player objects (.id, .rating, optional .gender)
+   * @param {string} mode – 'singles' | 'doubles'
+   * @param {boolean|object} [opts] – true = ignore the level limit (old signature), or
+   *   { ignoreGap, maxGapFor(group) → number, format, exclusions }
+   * @returns {Array<{teamA: string[], teamB: string[], players: object[]}>}
+   */
+  function generatePairings(players, mode, opts = {}) {
+    const o = typeof opts === 'boolean' ? { ignoreGap: opts } : (opts || {});
+    const format = o.format || 'any';
     const size = mode === 'doubles' ? 2 : 1;
     const needed = size * 2;
     if (players.length < needed) return [];
 
-    const combos = combinations(players, needed);
     const pairings = [];
-
-    for (const group of combos) {
-      // Skip groups where the rating gap is too large (unless forced)
-      if (!ignoreGap) {
+    for (const group of combinations(players, needed)) {
+      if (hasExclusion(group.map(p => p.id), o.exclusions)) continue;
+      if (!o.ignoreGap) {
         const ratings = group.map(p => p.rating);
-        if (Math.max(...ratings) - Math.min(...ratings) > MAX_RATING_GAP) continue;
+        const limit = o.maxGapFor ? o.maxGapFor(group) : MAX_RATING_GAP;
+        if (Math.max(...ratings) - Math.min(...ratings) > limit) continue;
       }
-
-      if (mode === 'singles') {
-        pairings.push({ teamA: [group[0].id], teamB: [group[1].id], players: group });
-      } else {
-        // For doubles, try all ways to split 4 into 2+2
-        const splits = splitIntoTeams(group);
-        for (const [a, b] of splits) {
-          pairings.push({
-            teamA: a.map(p => p.id),
-            teamB: b.map(p => p.id),
-            players: group,
-          });
-        }
+      const splits = mode === 'singles' ? [[[group[0]], [group[1]]]] : splitIntoTeams(group);
+      for (const [a, b] of splits) {
+        if (!formatFit(a, b, format).ok) continue;
+        pairings.push({ teamA: a.map(p => p.id), teamB: b.map(p => p.id), players: group });
       }
     }
     return pairings;
@@ -78,62 +163,84 @@ const Matchmaker = (() => {
     return results;
   }
 
+  const pairKey = (a, b) => (a < b ? `${a}|${b}` : `${b}|${a}`);
+
+  /** How often pairs partnered / faced each other in the recent games. */
+  function recentPairCounts(matches) {
+    const partners = new Map();
+    const opponents = new Map();
+    const bump = (m, k) => m.set(k, (m.get(k) || 0) + 1);
+    for (const m of (matches || []).slice(0, RECENT_MATCHES)) {
+      for (const team of [m.teamA || [], m.teamB || []]) {
+        for (let i = 0; i < team.length; i++) for (let j = i + 1; j < team.length; j++) bump(partners, pairKey(team[i], team[j]));
+      }
+      for (const a of m.teamA || []) for (const b of m.teamB || []) bump(opponents, pairKey(a, b));
+    }
+    return { partners, opponents };
+  }
+
   /**
    * Score a pairing. Lower = better.
-   * Balanced approach: team skill balance + wait fairness + games played fairness
+   * @param {object} [recent] – recentPairCounts(db.matches), passed in when scoring many pairings
    */
-  function scorePairing(pairing, db) {
+  function scorePairing(pairing, db, recent = recentPairCounts(db.matches)) {
     const { teamA, teamB, players } = pairing;
+    const byId = id => db.players.find(pl => pl.id === id);
 
-    // 1) Team balance: avg rating of each team should be close
+    // 1) Team balance: average rating of each team should be close
     const avgA = avg(teamA.map(id => getPlayerRating(id, db)));
     const avgB = avg(teamB.map(id => getPlayerRating(id, db)));
-    const ratingDiff = Math.abs(avgA - avgB);
-    const skillScore = ratingDiff; // lower = more balanced
+    const skillScore = Math.abs(avgA - avgB);
 
-    // 2) Wait fairness: prioritize players who joined queue earliest
-    //    Queue is now array of {id, joinedAt, gamesPlayedToday}
+    // 2) Wait fairness: longest waiting first, fewest games this session first.
+    //    (The same for every split of a group: it decides WHO plays.)
     const now = Date.now();
     let waitScore = 0;
     for (const p of players) {
       const qEntry = db.queue.find(q => q.id === p.id);
       if (qEntry) {
-        const waitMins = (now - qEntry.joinedAt) / 60000;
-        // Bonus for waiting longer (negative = better score)
-        waitScore -= waitMins * 2;
-        // Penalty for more games played today (fairness)
+        waitScore -= ((now - qEntry.joinedAt) / 60000) * 2;
         waitScore += (qEntry.gamesPlayedToday || 0) * 30;
       }
     }
 
-    // 3) Variety: penalize if these players played together recently
-    const recentMatches = db.matches.slice(0, 20);
-    let repeatPenalty = 0;
-    for (const m of recentMatches) {
+    // 3) Variety: repeat partners (most), repeat opponents, the same group again
+    let varietyPenalty = 0;
+    for (const team of [teamA, teamB]) {
+      for (let i = 0; i < team.length; i++) {
+        for (let j = i + 1; j < team.length; j++) {
+          varietyPenalty += (recent.partners.get(pairKey(team[i], team[j])) || 0) * PARTNER_REPEAT_PENALTY;
+        }
+      }
+    }
+    for (const a of teamA) for (const b of teamB) {
+      varietyPenalty += (recent.opponents.get(pairKey(a, b)) || 0) * OPPONENT_REPEAT_PENALTY;
+    }
+    const doubles = teamA.length === 2;
+    for (const m of (db.matches || []).slice(0, RECENT_MATCHES)) {
       const matchPlayers = [...m.teamA, ...m.teamB];
       const overlap = players.filter(p => matchPlayers.includes(p.id)).length;
-      if (overlap >= (db.settings.gameMode === 'doubles' ? 3 : 2)) {
-        repeatPenalty += 100;
-      }
+      if (overlap >= (doubles ? 3 : 2)) varietyPenalty += SAME_GROUP_PENALTY;
     }
 
     // 4) Streak balance: pair winning-streak players against each other
-    const streakA = avg(teamA.map(id => {
-      const p = db.players.find(pl => pl.id === id);
-      return p ? p.streak : 0;
-    }));
-    const streakB = avg(teamB.map(id => {
-      const p = db.players.find(pl => pl.id === id);
-      return p ? p.streak : 0;
-    }));
-    const streakBalance = Math.abs(streakA - streakB) * 10;
+    const streak = id => byId(id)?.streak || 0;
+    const streakBalance = Math.abs(avg(teamA.map(streak)) - avg(teamB.map(streak))) * 10;
+
+    // 5) Prefer mixed: an all-men / all-women game when the format prefers mixed
+    let formatPenalty = 0;
+    if (doubles && (db.settings?.doublesFormat || 'prefer-mixed') === 'prefer-mixed') {
+      const fit = formatFit(teamA.map(byId).filter(Boolean), teamB.map(byId).filter(Boolean));
+      if (!fit.mixed) formatPenalty = NON_MIXED_PENALTY;
+    }
 
     // Weighted total (lower = better).
     // Challenge factor (settings, 0–0.5) relaxes the team-balance weight so
     // wait time and variety win more often over perfectly even teams.
     const cf = Math.min(Math.max(Number(db.settings?.challengeFactor) || 0, 0), 1);
     const skillWeight = 0.40 * (1 - cf);
-    return (skillScore * skillWeight) + (waitScore * 0.35) + (repeatPenalty * 0.15) + (streakBalance * 0.10);
+    return (skillScore * skillWeight) + (waitScore * 0.35) + (varietyPenalty * 0.15)
+      + (streakBalance * 0.10) + formatPenalty;
   }
 
   function getPlayerRating(id, db) {
@@ -148,7 +255,7 @@ const Matchmaker = (() => {
   /**
    * Find the best match(es) for available courts.
    * Queue entries are {id, joinedAt, gamesPlayedToday}.
-   * @returns {Array<{courtId, teamA, teamB}>} – matches to create
+   * @returns {Array<{courtId, teamA, teamB, label}>} – matches to create
    */
   function findMatches() {
     const db = DB.get();
@@ -157,75 +264,70 @@ const Matchmaker = (() => {
 
     const mode = db.settings.gameMode;
     const needed = mode === 'doubles' ? 4 : 2;
+    const format = FORMATS.includes(db.settings.doublesFormat) ? db.settings.doublesFormat : 'prefer-mixed';
 
-    // Build set of player IDs currently in active matches
+    // Players currently in active matches
     const usedPlayerIds = new Set();
     for (const am of db.activeMatches) {
       [...am.teamA, ...am.teamB].forEach(id => usedPlayerIds.add(id));
     }
 
-    // Get queued players, filtering out anyone already playing (safety check)
+    // Queued players, in queue order, minus anyone already playing (safety check)
     const queuedPlayers = db.queue
       .filter(q => !usedPlayerIds.has(q.id))
       .map(q => db.players.find(p => p.id === q.id))
       .filter(Boolean);
-
     if (queuedPlayers.length < needed) return [];
 
-    const results = [];
+    const now = Date.now();
+    const joinedAt = new Map(db.queue.map(q => [q.id, q.joinedAt]));
+    const waitMins = id => (joinedAt.has(id) ? (now - joinedAt.get(id)) / 60000 : 0);
+    const rules = {
+      format,
+      exclusions: db.exclusions || {},
+      maxGapFor: group => allowedGap(Math.max(...group.map(p => waitMins(p.id)))),
+    };
+    const recent = recentPairCounts(db.matches);
 
+    const results = [];
     for (const court of availableCourts) {
       const available = queuedPlayers.filter(p => !usedPlayerIds.has(p.id));
       if (available.length < needed) break;
 
-      // Limit combo explosion: take enough players for this court plus look-ahead buffer
-      const pool = available.slice(0, needed * 3);
-      const pairings = generatePairings(pool, mode);
-
+      // Look at the front of the queue (plus a buffer) so queue order matters
+      let pairings = generatePairings(available.slice(0, needed * 3), mode, rules);
       if (pairings.length === 0) {
-        // No valid pairings within gap limit — force-assign ignoring gap constraint
-        const allPairings = generatePairings(available, mode, true);
-        if (allPairings.length === 0) break;
+        // Nothing fits at the front: look further back and drop the level
+        // limit, but keep the format and "prefer not to play with" rules.
+        pairings = generatePairings(available.slice(0, needed * 6), mode, { ...rules, ignoreGap: true });
+      }
+      if (pairings.length === 0) break; // the same players are left for the next court
 
-        let bestScore = Infinity;
-        let bestPairing = null;
-        for (const pairing of allPairings) {
-          const score = scorePairing(pairing, db);
-          if (score < bestScore) {
-            bestScore = score;
-            bestPairing = pairing;
-          }
-        }
-        if (bestPairing) {
-          results.push({
-            courtId: court.id,
-            teamA: bestPairing.teamA,
-            teamB: bestPairing.teamB,
-          });
-          bestPairing.players.forEach(p => usedPlayerIds.add(p.id));
-        }
-        continue;
+      // Someone has waited too long: their game comes first, if any line-up fits them
+      const front = available.slice(0, needed * 3);
+      const longest = front.reduce((a, b) => (waitMins(b.id) > waitMins(a.id) ? b : a));
+      if (waitMins(longest.id) >= PRIORITY_AFTER_MIN) {
+        const withThem = pairings.filter(pr => pr.players.some(p => p.id === longest.id));
+        if (withThem.length) pairings = withThem;
       }
 
-      // Score and pick best
       let bestScore = Infinity;
       let bestPairing = null;
       for (const pairing of pairings) {
-        const score = scorePairing(pairing, db);
+        const score = scorePairing(pairing, db, recent);
         if (score < bestScore) {
           bestScore = score;
           bestPairing = pairing;
         }
       }
-
-      if (bestPairing) {
-        results.push({
-          courtId: court.id,
-          teamA: bestPairing.teamA,
-          teamB: bestPairing.teamB,
-        });
-        bestPairing.players.forEach(p => usedPlayerIds.add(p.id));
-      }
+      const byId = id => db.players.find(p => p.id === id);
+      results.push({
+        courtId: court.id,
+        teamA: bestPairing.teamA,
+        teamB: bestPairing.teamB,
+        label: lineupLabel(bestPairing.teamA.map(byId), bestPairing.teamB.map(byId)),
+      });
+      bestPairing.players.forEach(p => usedPlayerIds.add(p.id));
     }
 
     return results;
@@ -243,5 +345,8 @@ const Matchmaker = (() => {
     return proposals.length;
   }
 
-  return { findMatches, autoAssign, scorePairing, generatePairings, splitIntoTeams };
+  return {
+    findMatches, autoAssign, scorePairing, generatePairings, splitIntoTeams,
+    formatFit, lineupLabel, allowedGap, FORMATS,
+  };
 })();

@@ -54,13 +54,26 @@ const PlayerCloud = (() => {
       device_id: deviceId,
       display_name: profile.displayName,
       skill_level: profile.skillLevel,
-      contact: profile.contact || null,
-      gender: profile.gender || null,
-      weight_kg: profile.weightKg || null,
+      contact: profile.contact || null, // moved to a QM-only table by the database
+      plays_as: playsAsForCloud(profile.playsAs),
+      // weight stays on the phone (calories); no gender identity is asked or sent
       status: 'pending',
       type: 'registration',
     }).select().single();
     return { data, error };
+  }
+
+  /** 'M' / 'F' → the doubles side; 'either', 'undisclosed' or no answer → null (fits any slot). */
+  function playsAsForCloud(v) { return v === 'M' || v === 'F' ? v : null; }
+
+  /** Change this player's doubles side after approval (005_matching.sql). */
+  async function setPlaysAs(deviceId, playsAs) {
+    if (!ready()) return false;
+    const { data, error } = await sb.rpc('set_my_plays_as', {
+      p_club_id: clubId, p_device_id: deviceId, p_plays_as: playsAsForCloud(playsAs),
+    });
+    if (error) { console.warn('[PlayerCloud] setPlaysAs:', error.message); return false; }
+    return !!data;
   }
 
   async function submitQueueRequest(deviceId, playerId, displayName, skillLevel) {
@@ -394,7 +407,7 @@ const PlayerCloud = (() => {
   return {
     init, ready, setClub, findClub,
     getLinkedPlayerId,
-    submitJoinRequest, getMyRequest,
+    submitJoinRequest, getMyRequest, setPlaysAs, playsAsForCloud,
     submitQueueRequest, getMyQueueRequest, submitLeaveRequest,
     createMatchRequest, getMyMatchRequest, getMyInvites, respondToInvite,
     cancelMatchRequest, subscribeInvites, subscribeMatchRequest,

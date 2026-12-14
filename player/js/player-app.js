@@ -5,7 +5,7 @@ const PlayerApp = (() => {
 
   // ── State ─────────────────────────────────────────────────
   let deviceId    = null;
-  let profile     = null;  // { displayName, contact, gender, weightKg, skillLevel }
+  let profile     = null;  // { displayName, contact, playsAs, weightKg, skillLevel } — weight never leaves the phone
   let linkedId    = null;  // Supabase players.id
   let playerData  = null;  // full row from players table
   let currentTab  = 'queue';
@@ -64,13 +64,34 @@ const PlayerApp = (() => {
     return d.toLocaleDateString([], { month: 'short', day: 'numeric' });
   }
 
+  const PLAYS_AS_LABEL = {
+    M: "Men's side", F: "Women's side", either: 'Either', undisclosed: 'Prefer not to say',
+  };
+
+  /** Profiles saved before the doubles-side question: keep only what matching needs. */
+  function migrateProfile(p) {
+    if (!p || 'playsAs' in p) return p;
+    const g = String(p.gender || '').toLowerCase();
+    const { gender, ...rest } = p;
+    const migrated = { ...rest, playsAs: g === 'male' ? 'M' : g === 'female' ? 'F' : g ? 'undisclosed' : '' };
+    localStorage.setItem('playerProfile', JSON.stringify(migrated));
+    return migrated;
+  }
+
+  /** Send this phone's doubles side to the current club's player list. */
+  async function syncPlaysAs() {
+    if (!linkedId || !PlayerCloud.ready()) return;
+    const ok = await PlayerCloud.setPlaysAs(deviceId, profile?.playsAs);
+    if (ok && playerData) playerData.gender = PlayerCloud.playsAsForCloud(profile?.playsAs);
+  }
+
   function calories(durationMs) {
     const mins = durationMs / 60000;
     const MET  = (profile?.gameMode === 'singles') ? 8.0 : 6.5;
     const kg   = parseFloat(profile?.weightKg) || null;
     if (kg) return Math.round(mins * MET * kg / 200);
-    // estimate by gender default
-    const defaultKg = profile?.gender === 'Female' ? 60 : 65;
+    // no weight entered: a rough average
+    const defaultKg = profile?.playsAs === 'F' ? 60 : 65;
     return Math.round(mins * MET * defaultKg / 200);
   }
 
@@ -103,7 +124,7 @@ const PlayerApp = (() => {
       localStorage.setItem('deviceId', deviceId);
     }
 
-    profile  = JSON.parse(localStorage.getItem('playerProfile') || 'null');
+    profile  = migrateProfile(JSON.parse(localStorage.getItem('playerProfile') || 'null'));
     localStorage.removeItem('linkedPlayerId');  // single-club version: links are now per club
     localStorage.removeItem('bqm-currency');
 
@@ -289,7 +310,12 @@ const PlayerApp = (() => {
       }),
     ];
     if (linkedId) {
-      jobs.push(PlayerCloud.getPlayer(linkedId).then(d => { playerData = d; }));
+      jobs.push(PlayerCloud.getPlayer(linkedId).then(d => {
+        playerData = d;
+        // First time linked here: fill in the doubles side if the club has none.
+        // (Never overwrite it on load — the QM may have corrected it.)
+        if (d && !d.gender && PlayerCloud.playsAsForCloud(profile?.playsAs)) syncPlaysAs();
+      }));
       jobs.push(PlayerCloud.getPlayerMatches(linkedId).then(d => {
         myMatches = d.map(annotateMatch);
       }));
@@ -404,14 +430,6 @@ const PlayerApp = (() => {
 
   // ── Profile Setup ─────────────────────────────────────────
   function bindSetupForm() {
-    const genderOther = document.getElementById('setup-gender');
-    if (genderOther) {
-      genderOther.addEventListener('change', () => {
-        const wrap = document.getElementById('gender-other-wrap');
-        if (wrap) wrap.style.display = genderOther.value === 'Other' ? 'block' : 'none';
-      });
-    }
-
     const weightToggle = document.getElementById('weight-toggle');
     const weightRow = document.getElementById('weight-row');
     if (weightToggle && weightRow) {
@@ -422,17 +440,14 @@ const PlayerApp = (() => {
 
     document.getElementById('setup-form')?.addEventListener('submit', async e => {
       e.preventDefault();
-      const genderVal = document.getElementById('setup-gender').value;
-      const genderFinal = genderVal === 'Other'
-        ? (document.getElementById('setup-gender-other').value.trim() || 'Other')
-        : genderVal;
       const weightInput = document.getElementById('setup-weight');
       const weightKg = weightInput?.value ? parseFloat(weightInput.value) : null;
 
+      const previousPlaysAs = profile?.playsAs || '';
       profile = {
         displayName: document.getElementById('setup-name').value.trim(),
         contact:     document.getElementById('setup-contact').value.trim(),
-        gender:      genderFinal,
+        playsAs:     document.getElementById('setup-plays-as').value, // '', 'M', 'F', 'either', 'undisclosed'
         weightKg,
         skillLevel:  document.getElementById('setup-level').value,
       };
@@ -442,8 +457,12 @@ const PlayerApp = (() => {
       localStorage.setItem('playerProfile', JSON.stringify(profile));
       updateProfileHeader();
 
-      // Editing the profile of an approved player: nothing to register
+      // Editing the profile of an approved player: nothing to register,
+      // but a changed doubles side goes to the queue master's player list
       if (linkedId) {
+        if (PlayerCloud.playsAsForCloud(previousPlaysAs) !== PlayerCloud.playsAsForCloud(profile.playsAs)) {
+          await syncPlaysAs();
+        }
         showScreen('screen-main');
         switchTab('profile');
         return;
@@ -1130,7 +1149,7 @@ const PlayerApp = (() => {
           <h4>My Details</h4>
           <div class="profile-row"><span>Name</span><span>${esc(profile.displayName)}</span></div>
           <div class="profile-row"><span>Contact</span><span>${esc(profile.contact || '—')}</span></div>
-          <div class="profile-row"><span>Gender</span><span>${esc(profile.gender || '—')}</span></div>
+          <div class="profile-row"><span>Doubles side</span><span>${esc(PLAYS_AS_LABEL[profile.playsAs] || 'Not answered')}</span></div>
           <div class="profile-row"><span>Weight</span><span>${esc(weightNote)}</span></div>
           <div class="profile-row"><span>Level</span><span>${esc(p?.skill_level || profile.skillLevel)}</span></div>
           <div class="profile-row"><span>ELO Rating</span><span>${p?.rating || '—'}</span></div>
@@ -1208,15 +1227,7 @@ const PlayerApp = (() => {
       document.getElementById('setup-name').value    = profile.displayName || '';
       document.getElementById('setup-contact').value = profile.contact || '';
       document.getElementById('setup-level').value   = profile.skillLevel || 'C';
-      const g = document.getElementById('setup-gender');
-      const knownGenders = ['Male','Female','Non-binary','Genderqueer','Agender','Transgender','Prefer not to say','Other'];
-      if (knownGenders.includes(profile.gender)) {
-        g.value = profile.gender;
-      } else {
-        g.value = 'Other';
-        document.getElementById('setup-gender-other').value = profile.gender || '';
-        document.getElementById('gender-other-wrap').style.display = 'block';
-      }
+      document.getElementById('setup-plays-as').value = profile.playsAs || '';
       if (profile.weightKg) {
         document.getElementById('weight-toggle').checked = true;
         document.getElementById('weight-row').style.display = 'block';

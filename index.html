@@ -144,6 +144,14 @@
           <option value="G">G</option>
         </select>
       </div>
+      <div class="form-group" style="flex:1">
+        <label for="player-gender">Doubles side</label>
+        <select id="player-gender" title="Used for mixed / men's / women's doubles">
+          <option value="">Any side</option>
+          <option value="M">♂ Men's side</option>
+          <option value="F">♀ Women's side</option>
+        </select>
+      </div>
       <button class="btn btn-primary" onclick="App.addPlayer()">Add Player</button>
     </div>
 
@@ -153,6 +161,7 @@
           <tr>
             <th>#</th>
             <th>Name</th>
+            <th title="Doubles side (for mixed / men's / women's doubles). Click to change.">Side</th>
             <th>Rating</th>
             <th>Level</th>
             <th>Matches</th>
@@ -289,6 +298,15 @@
         <select id="set-mode">
           <option value="singles">Singles (1v1)</option>
           <option value="doubles">Doubles (2v2)</option>
+        </select>
+      </div>
+      <div class="settings-row">
+        <label for="set-doubles-format" title="Players with no gender set fit any slot">Doubles format</label>
+        <select id="set-doubles-format">
+          <option value="prefer-mixed">Mixed preferred (else men's / women's)</option>
+          <option value="mixed">Mixed only</option>
+          <option value="same">Men's &amp; women's only</option>
+          <option value="any">Ignore gender</option>
         </select>
       </div>
       <div class="settings-row">
